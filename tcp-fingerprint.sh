@@ -15,6 +15,13 @@
 #                                  ws=8 -> 8MB, ws=9 -> 16MB, ws=4 -> 512KB
 #   MSS                          — из MTU (1500 -> 1460); при --mss-strict
 #                                  форсируется nft-правилом для exit IP
+#   net.ipv4.ip_local_port_range — эфемерные порты: Windows/iOS 49152-65535,
+#                                  Android = дефолт Linux 32768-60999
+#   IP ID (nft, exit IP)         — windows: глобальный счётчик +1/пакет, как в
+#                                  Windows; Android/iOS и так per-flow — не трогаем
+#   stealth (nft, exit IP)       — молча дропать входящие SYN/новый UDP/ping на
+#                                  exit IP: так выглядит машина за роутером, а
+#                                  тишина снаружи — у ~99% реальных Windows
 #
 # Не трогает: sshd, fail2ban, docker, tcp_wmem, nft-таблицы других сервисов
 # (управляет только своей таблицей tcp_fingerprint). Все изменения обратимы:
@@ -23,7 +30,8 @@
 # Запуск без аргументов в интерактивном терминале показывает меню.
 #
 # Использование:
-#   tcp-fingerprint.sh apply <windows|android|iphone|off> [--exit-ip IP] [--mss-strict] [-y]
+#   tcp-fingerprint.sh apply <windows|android|iphone|off> [--exit-ip IP]
+#                           [--mss-strict] [--stealth|--no-stealth] [-y]
 #   tcp-fingerprint.sh status
 #   tcp-fingerprint.sh verify [--ip X.X.X.X]
 #   tcp-fingerprint.sh uninstall [-y]
@@ -33,7 +41,7 @@
 # ============================================================================
 set -u
 
-VERSION="1.3.6"
+VERSION="1.4.0"
 NAME="tcp-fingerprint"
 RAW_URL="https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh"
 MENU_MODE=0   # 1 когда действие вызвано из интерактивного меню
@@ -48,21 +56,26 @@ ORIG_FILE="$STATE_DIR/orig.conf"          # оригинальные значе�
 PRESET_FILE="$STATE_DIR/preset"           # имя текущего пресета
 EXITIP_FILE="$STATE_DIR/exit_ip"          # выходящий IP (если задан)
 MSSSTRICT_FILE="$STATE_DIR/mss_strict"    # 1 = форсировать MSS 1460 через nft
+STEALTH_FILE="$STATE_DIR/stealth"         # 1 = молча дропать входящие на exit IP
 FOREIGN_DIR="$STATE_DIR/foreign"          # бэкапы чужих sysctl-файлов (для off/uninstall)
 
-# --- пресеты: preset|ttl|timestamps|window|wscale|strict ---------------------
+# --- пресеты: preset|ttl|timestamps|window|wscale|strict|ports_lo|ports_hi|synopts
 # strict: 1 = жёстко подгонять wscale (для iphone требует rmem_max=512KB);
 #         0 = не жертвовать пропускной способностью, wscale останется системным.
-# Порядок опций SYN (меняется только ядром, не sysctl):
-#   windows: mss,nop,nop,sackOK,nop,ws   — совпадает с Win10/11  (full)
-#   android: mss,sack,ts,nop,ws          — совпадает с Android   (full)
-#   iphone : совпадает только TTL/окно/TS/wscale, порядок опций iOS
-#            (mss,nop,ws,nop,nop,ts,sok,eol) невоспроизводим sysctl (partial)
+# ports_lo/ports_hi: эфемерный диапазон net.ipv4.ip_local_port_range
+#   windows и iOS (BSD): 49152-65535;  Android = дефолт ядра Linux: 32768-60999
+# synopts: ожидаемый порядок kinds опций SYN (меняется только ядром, не sysctl):
+#   windows: 2-1-1-4-1-3 (mss,nop,nop,sackOK,nop,ws) = Win10/11      [full]
+#   android: 2-4-8-1-3 (mss,sack,ts,nop,ws)          = Android       [full]
+#   iphone : 2-4-8-1-3 (нативный Linux; порядок опций iOS
+#            mss,nop,ws,nop,nop,ts,sok,eol невоспроизводим sysctl)   [partial]
+# IP ID: windows — глобальный счётчик +1/пакет через nft (эмуляция Windows);
+#        android/iphone — нативное per-flow поведение ядер этих ОС, не трогаем.
 PRESET_TABLE="
-windows|128|0|64240|8|1
-android|64|1|65535|9|1
-iphone|64|1|65535|4|1
-off|-|-|-|-|-
+windows|128|0|64240|8|1|49152|65535|2-1-1-4-1-3
+android|64|1|65535|9|1|32768|60999|2-4-8-1-3
+iphone|64|1|65535|4|1|49152|65535|2-4-8-1-3
+off|-|-|-|-|-|-|-
 "
 
 # --- цвета (только если stdout — терминал) ----------------------------------
@@ -97,7 +110,7 @@ need_root() {
     [ "$(id -u)" = "0" ] || die "запустите от root (sudo)"
 }
 
-get_preset_field() { # $1=preset $2=номер поля (1..6)
+get_preset_field() { # $1=preset $2=номер поля (1..9)
     echo "$PRESET_TABLE" | awk -F'|' -v p="$1" -v f="$2" '$1==p {print $f}'
 }
 
@@ -126,11 +139,36 @@ detect_mtu() {
     [ -n "$dev" ] && cat "/sys/class/net/$dev/mtu" 2>/dev/null
 }
 
+# source-адрес маршрута по умолчанию — scope для nft-правил, когда exit IP не задан
+detect_src() {
+    ip route get 1.1.1.1 2>/dev/null | grep -oE 'src [0-9.]+' | awk '{print $2}' | head -1
+}
+
+# есть ли на адресе $1 слушающие сокеты: stealth на таком IP включать нельзя —
+# иначе вход к этим сервисам будет молча дропаться
+has_listeners() { # $1 = ip
+    ss -H -tln 2>/dev/null | awk -v ip="$1" '{
+        addr = $4; sub(/:[0-9]+$/, "", addr)
+        if (addr == ip || addr == "*" || addr == "0.0.0.0" || addr == "[::]") found = 1
+    } END { if (found) exit 0; exit 1 }'
+}
+
+# быстрая проверка исходящей связи (для автоотката новых nft-правил)
+outbound_ok() { # $1 = src-ip|""
+    local code
+    if [ -n "$1" ]; then
+        code=$(curl -4 -s --max-time 5 --interface "$1" -o /dev/null -w '%{http_code}' "http://${TCPF_DST:-1.1.1.1}/" 2>/dev/null)
+    else
+        code=$(curl -4 -s --max-time 5 -o /dev/null -w '%{http_code}' "http://${TCPF_DST:-1.1.1.1}/" 2>/dev/null)
+    fi
+    [ -n "$code" ] && [ "$code" != "000" ]
+}
+
 # ============================ зависимости ===================================
 # Ядро (есть в любой Debian 12/13): sysctl, ip, awk, grep — отсутствие
 # означает нестандартную систему; die с подсказкой.
 ensure_tools() {
-    for c in sysctl ip awk grep; do
+    for c in sysctl ip ss awk grep; do
         command -v "$c" >/dev/null || die "нет утилиты '$c' — установите: apt-get install -y iproute2 gawk procps"
     done
 }
@@ -139,10 +177,10 @@ ensure_tools() {
 # В меню предлагается установка, в CLI — подсказка.
 ensure_nft() {
     command -v nft >/dev/null 2>&1 && return 0
-    if apt_get_offer_install nftables "nftables (нужен для TTL/MSS-страховки на exit IP)"; then
+    if apt_get_offer_install nftables "nftables (нужен для TTL/MSS-страховки, IP ID и stealth на exit IP)"; then
         return 0
     fi
-    die "нет nft. Установите: sudo apt-get install -y nftables  (или запустите без --exit-ip)"
+    die "нет nft. Установите: sudo apt-get install -y nftables  (или запустите с --no-stealth без --exit-ip)"
 }
 
 # tcpdump — нужен для калибровки окна и verify.
@@ -186,7 +224,7 @@ apt_get_offer_install() {
 }
 
 # ==================== замер SYN (для калибровки/verify) ======================
-# measure_syn_full <src-ip|""> <dst-ip> -> "ttl|win|mss|wscale|ts|ece"
+# measure_syn_full <src-ip|""> <dst-ip> -> "ttl|win|mss|wscale|ts|ece|id|synopts|sport"
 measure_syn_full() {
     local src="$1" dst="$2" f out line1 line2
     f=$(mktemp /tmp/tcpf-syn.XXXXXX)
@@ -213,7 +251,16 @@ measure_syn_full() {
     ts=0; echo "$line2" | grep -qiE 'ts val' && ts=1
     flags=$(echo "$line1" | grep -oE 'Flags \[[^]]*\]' | grep -oE '\[[^]]*\]')
     ece=0; echo "$flags" | grep -qE 'E|W' && ece=1   # ECE/CWR в SYN = просим ECN
-    echo "${ttl:-?}|${win:-?}|${mss:-?}|${ws:-?}|$ts|$ece"
+    id=$(echo "$line1" | grep -oE 'id [0-9]+' | grep -oE '[0-9]+')
+    # исходящий порт пробы (из "src.port > dst.port: ...")
+    sport=$(echo "$line2" | sed -E 's/^[[:space:]]*IP[46]?[[:space:]]+//; s/[[:space:]]+> .*//' | awk -F'.' '{print $NF}')
+    # порядок kinds опций SYN: mss=2 nop=1 wscale=3 sackOK=4 ts=8 eol=0
+    kinds=$(echo "$line2" | grep -oE 'options \[[^]]*\]' | sed -E 's/^options \[//; s/\]$//' \
+        | tr ',' '\n' | sed -E 's/^[[:space:]]+//' \
+        | awk '{ if ($1=="mss") k=2; else if ($1=="nop") k=1; else if ($1=="wscale") k=3;
+                else if ($1=="sackOK") k=4; else if ($1=="ts") k=8; else if ($1=="eol") k=0; else k="?" }
+               { s = (s=="" ? "" : s "-") k } END { print s }')
+    echo "${ttl:-?}|${win:-?}|${mss:-?}|${ws:-?}|$ts|$ece|${id:-?}|${kinds:-?}|${sport:-?}"
 }
 
 # ==================== калибровка окна ========================================
@@ -252,9 +299,14 @@ save_orig() { # один раз: что было на сервере ДО нас
             echo "net.ipv4.tcp_sack = $(sysctl_get net.ipv4.tcp_sack)"
             echo "net.ipv4.tcp_rmem = $(sysctl_get net.ipv4.tcp_rmem | tr '\t' ' ')"
             echo "net.ipv4.tcp_wmem = $(sysctl_get net.ipv4.tcp_wmem | tr '\t' ' ')"
+            echo "net.ipv4.ip_local_port_range = $(sysctl_get net.ipv4.ip_local_port_range | tr '\t' ' ')"
             echo "net.core.rmem_max = $(sysctl_get net.core.rmem_max)"
         } > "$ORIG_FILE"
         log "оригинальные значения сохранены в $ORIG_FILE"
+    else
+        # ключ появился в v1.4.0 — дописать в существующий файл оригиналов
+        grep -q 'ip_local_port_range' "$ORIG_FILE" || \
+            echo "net.ipv4.ip_local_port_range = $(sysctl_get net.ipv4.ip_local_port_range | tr '\t' ' ')" >> "$ORIG_FILE"
     fi
 }
 
@@ -284,6 +336,18 @@ migrate_manual_files() {
         rm -f "$oldnft"
         log "мигрировано: удалена ручная nft-таблица winfp"
     fi
+    # артефакты ручных тестов функций v1.4 (до вхождения их в скрипт):
+    # порт-диапазон и IP ID теперь управляются самим скриптом — дубли опасны
+    if [ -f "/etc/sysctl.d/99-zz-tests.conf" ]; then
+        rm -f /etc/sysctl.d/99-zz-tests.conf
+        log "мигрировано: удалён ручной /etc/sysctl.d/99-zz-tests.conf (порт-диапазон теперь в $SYSCTL_FILE)"
+    fi
+    if [ -f "/etc/systemd/system/tcp-ipid-test.service" ]; then
+        systemctl disable --now tcp-ipid-test.service >/dev/null 2>&1 || true
+        rm -f /etc/systemd/system/tcp-ipid-test.service /etc/tcp-ipid-test.nft
+        nft delete table ip tcp_ipid_test 2>/dev/null || true
+        log "мигрировано: удалены ручные tcp-ipid-test.service и таблица tcp_ipid_test (IP ID теперь в таблице tcp_fingerprint)"
+    fi
     systemctl daemon-reload >/dev/null 2>&1 || true
 }
 
@@ -296,10 +360,10 @@ neutralize_foreign_sysctls() {
     for f in /etc/sysctl.d/*.conf /etc/sysctl.conf; do
         [ -f "$f" ] || continue
         [ "$f" = "$SYSCTL_FILE" ] && continue
-        grep -Eq "^[[:space:]]*(net\.ipv4\.(ip_default_ttl|tcp_timestamps|tcp_rmem|tcp_ecn|tcp_sack)|net\.core\.rmem_max)[[:space:]]*=" "$f" || continue
+        grep -Eq "^[[:space:]]*(net\.ipv4\.(ip_default_ttl|tcp_timestamps|tcp_rmem|tcp_ecn|tcp_sack|ip_local_port_range)|net\.core\.rmem_max)[[:space:]]*=" "$f" || continue
         bak="$FOREIGN_DIR/$(echo "$f" | tr '/' '_')"
         [ -f "$bak" ] || cp "$f" "$bak"
-        if sed -Ei "s@^([[:space:]]*)((net\.ipv4\.(ip_default_ttl|tcp_timestamps|tcp_rmem|tcp_ecn|tcp_sack))|(net\.core\.rmem_max))[[:space:]]*=.*\$@\1# tcp-fingerprint: отключено (бэкап $bak): \2@" "$f"; then
+        if sed -Ei "s@^([[:space:]]*)((net\.ipv4\.(ip_default_ttl|tcp_timestamps|tcp_rmem|tcp_ecn|tcp_sack|ip_local_port_range))|(net\.core\.rmem_max))[[:space:]]*=.*\$@\1# tcp-fingerprint: отключено (бэкап $bak): \2@" "$f"; then
             log "нейтрализованы конфликтующие ключи в $f (бэкап: $bak)"
         else
             warn "не удалось нейтрализовать ключи в $f — наш файл 99-zz-* всё равно грузится последним"
@@ -325,30 +389,41 @@ restore_foreign_sysctls() {
 # Семейство "ip" (не inet): установка TCP-опций (maxseg) в inet-таблице
 # не поддерживается ядром (регистрация на v4+v6), в ip-таблице работает.
 # Ключевое слово "size" обязательно: "tcp option maxseg size set N".
-write_nft_files() { # $1 = exit ip, $2 = ttl (число), $3 = mss_strict (0/1)
-    local ip="$1" ttl="$2" strict="${3:-0}"
-    local mss_rule=""
-    if [ "$strict" = "1" ]; then
-        mss_rule='        tcp flags & (syn | rst) == syn tcp option maxseg size set 1460'
-    fi
-    cat > "$NFT_FILE" <<EOF
-# tcp-fingerprint: страховка TTL=$ttl${strict:+ + MSS 1460} для трафика с выходящего IP $ip
-# Загрузка: systemctl restart tcp-fingerprint-nft (unit сам удаляет таблицу перед применением)
-table ip tcp_fingerprint {
-    chain out {
-        type filter hook postrouting priority mangle; policy accept;
-        ip saddr $ip ip ttl set $ttl
-$mss_rule
-    }
-}
-EOF
-    # если mss_rule пустая — убрать пустую строку, чтобы файл оставался валидным
-    if [ "$strict" != "1" ]; then
-        sed -i '/^$/d' "$NFT_FILE"
-    fi
+write_nft_files() { # $1=exit ip $2=ttl $3=mss_strict(0/1) $4=ipid(0/1) $5=stealth(0/1)
+    local ip="$1" ttl="$2" strict="${3:-0}" ipid="${4:-0}" stealth="${5:-0}"
+    local off=$(( (RANDOM * 32768 + RANDOM) % 58000 + 2000 ))
+    local hdr="TTL=$ttl"
+    [ "$strict" = "1" ]  && hdr="$hdr + MSS 1460"
+    [ "$ipid" = "1" ]    && hdr="$hdr + IP ID-счётчик"
+    [ "$stealth" = "1" ] && hdr="$hdr + stealth"
+    {
+        echo "# tcp-fingerprint: $hdr для выходящего IP $ip"
+        echo "# Загрузка: systemctl restart tcp-fingerprint-nft (unit сам удаляет таблицу перед применением)"
+        echo "table ip tcp_fingerprint {"
+        echo "    chain out {"
+        echo "        type filter hook postrouting priority mangle; policy accept;"
+        echo "        ip saddr $ip ip ttl set $ttl"
+        [ "$strict" = "1" ] && echo '        tcp flags & (syn | rst) == syn tcp option maxseg size set 1460'
+        echo "    }"
+        if [ "$ipid" = "1" ]; then
+            echo "    chain ipid {"
+            echo "        type filter hook output priority filter + 10; policy accept;"
+            echo "        ip saddr $ip ip id set numgen inc mod 65535 offset $off << 16 counter"
+            echo "    }"
+        fi
+        if [ "$stealth" = "1" ]; then
+            echo "    chain in {"
+            echo "        type filter hook input priority filter; policy accept;"
+            echo "        ip daddr $ip tcp flags & (fin | syn | rst | ack) == syn drop"
+            echo "        ip daddr $ip ct state new meta l4proto udp drop"
+            echo "        ip daddr $ip icmp type echo-request drop"
+            echo "    }"
+        fi
+        echo "}"
+    } > "$NFT_FILE"
     cat > "$UNIT_FILE" <<EOF
 [Unit]
-Description=tcp-fingerprint: TTL insurance nft table
+Description=tcp-fingerprint: TTL/MSS insurance + IP ID + stealth nft table
 After=network-online.target
 Wants=network-online.target
 
@@ -395,6 +470,7 @@ net.ipv4.tcp_timestamps = $ts
 net.ipv4.tcp_ecn = 2
 net.ipv4.tcp_sack = 1
 net.ipv4.tcp_rmem = $rmem
+net.ipv4.ip_local_port_range = $(get_preset_field "$preset" 7) $(get_preset_field "$preset" 8)
 net.core.rmem_max = $rmax
 EOF
     fi
@@ -402,19 +478,21 @@ EOF
 
 # ==================== команды ===============================================
 cmd_apply() {
-    local preset="${1:-}" exit_ip="" assume=0 mss_strict=0
+    local preset="${1:-}" exit_ip="" assume=0 mss_strict=0 stealth=""
     shift || true
     while [ $# -gt 0 ]; do
         case "$1" in
-            --exit-ip)   exit_ip="$2"; shift 2 ;;
+            --exit-ip)    exit_ip="$2"; shift 2 ;;
             --mss-strict) mss_strict=1; shift ;;
-            -y|--yes)    assume=1; shift ;;
+            --stealth)    stealth=1; shift ;;
+            --no-stealth) stealth=0; shift ;;
+            -y|--yes)     assume=1; shift ;;
             *) die "неизвестный аргумент: $1" ;;
         esac
     done
     need_root; ensure_tools
     ASSUME_YES=$assume
-    local p_ttl p_ts p_win p_ws p_strict
+    local p_ttl p_ts p_win p_ws p_strict p_plo p_phi p_synopts
     case "$preset" in
         windows|android|iphone|off) ;;
         *) die "пресет должен быть: windows | android | iphone | off (см. help)" ;;
@@ -422,6 +500,8 @@ cmd_apply() {
     p_ttl=$(get_preset_field "$preset" 2); p_ts=$(get_preset_field "$preset" 3)
     p_win=$(get_preset_field "$preset" 4); p_ws=$(get_preset_field "$preset" 5)
     p_strict=$(get_preset_field "$preset" 6)
+    p_plo=$(get_preset_field "$preset" 7); p_phi=$(get_preset_field "$preset" 8)
+    p_synopts=$(get_preset_field "$preset" 9)
 
     save_orig
     migrate_manual_files
@@ -435,7 +515,7 @@ cmd_apply() {
         remove_nft_files
         echo "off" > "$PRESET_FILE"
         [ -n "$exit_ip" ] && echo "$exit_ip" > "$EXITIP_FILE"
-        rm -f "$MSSSTRICT_FILE"
+        rm -f "$MSSSTRICT_FILE" "$STEALTH_FILE"
         log "готово: отпечаток отключён, настройки из $ORIG_FILE восстановлены"
         return 0
     fi
@@ -458,6 +538,18 @@ cmd_apply() {
     neutralize_foreign_sysctls
     echo "$preset" > "$PRESET_FILE"
     [ "$mss_strict" = "1" ] && echo 1 > "$MSSSTRICT_FILE" || rm -f "$MSSSTRICT_FILE"
+
+    # stealth: явный флаг > сохранённый выбор > дефолт ВКЛ (тишина = как у ~99%
+    # реальных Windows за роутером). На IP со слушающими сервисами не включается.
+    local stealth_eff
+    if [ -n "$stealth" ]; then
+        stealth_eff=$stealth
+    elif [ -f "$STEALTH_FILE" ]; then
+        stealth_eff=$(cat "$STEALTH_FILE")
+    else
+        stealth_eff=1
+    fi
+    echo "$stealth_eff" > "$STEALTH_FILE"
 
     # заготовка sysctl-файла с предварительными значениями
     write_sysctl_file "$preset" $(( p_win * 2 > space ? space : p_win * 2 )) "$space" "$space" "$p_ttl" "$p_ts"
@@ -484,20 +576,37 @@ cmd_apply() {
     [ "$rb_ttl" = "$p_ttl" ] || warn "TTL не применился (получено '$rb_ttl' вместо '$p_ttl') — LXC/OpenVZ read-only?"
     [ "$rb_ecn" = "2" ] || warn "tcp_ecn не применился (получено '$rb_ecn' вместо '2') — LXC/OpenVZ read-only?"
 
-    # TTL/MSS-страховка через nft (по выходящему IP)
-    if [ -n "$exit_ip" ] || [ -f "$EXITIP_FILE" ]; then
+    # nft-страховка: TTL/MSS + IP ID (windows) + stealth — по выходящему IP
+    local nft_ip=""
+    [ -n "$exit_ip" ] && nft_ip="$exit_ip"
+    [ -z "$nft_ip" ] && [ -f "$EXITIP_FILE" ] && nft_ip="$(cat "$EXITIP_FILE")"
+    [ -z "$nft_ip" ] && nft_ip="$(detect_src)"
+    local ipid_flag=0
+    [ "$preset" = "windows" ] && ipid_flag=1
+    if [ -n "$exit_ip" ] || [ -f "$EXITIP_FILE" ] || [ "$ipid_flag" = "1" ] || [ "$stealth_eff" = "1" ]; then
         ensure_nft
     fi
-    if [ -n "$exit_ip" ]; then
-        echo "$exit_ip" > "$EXITIP_FILE"
-        write_nft_files "$exit_ip" "$p_ttl" "$mss_strict"
-        log "nft-страховка установлена для $exit_ip (unit: tcp-fingerprint-nft)"
-    elif [ -f "$EXITIP_FILE" ]; then
-        write_nft_files "$(cat "$EXITIP_FILE")" "$p_ttl" "$([ -f "$MSSSTRICT_FILE" ] && echo 1 || echo 0)"
-        log "nft-страховка обновлена для $(cat "$EXITIP_FILE")"
+    if [ -n "$nft_ip" ]; then
+        [ -n "$exit_ip" ] && echo "$exit_ip" > "$EXITIP_FILE"
+        local strict_eff="$mss_strict"
+        [ "$strict_eff" != "1" ] && [ -f "$MSSSTRICT_FILE" ] && strict_eff=1
+        if [ "$stealth_eff" = "1" ] && has_listeners "$nft_ip"; then
+            warn "на $nft_ip слушают сервисы — stealth НЕ включён (вход к ним молча дропать нельзя)"
+            stealth_eff=0
+        fi
+        write_nft_files "$nft_ip" "$p_ttl" "$strict_eff" "$ipid_flag" "$stealth_eff"
+        # самопроверка: новые правила не должны ломать исходящую связь
+        if ! outbound_ok "${src:-}"; then
+            warn "nft-правила v2 сломали исходящую связь — откатываю IP ID/stealth, оставляю TTL/MSS"
+            write_nft_files "$nft_ip" "$p_ttl" "$strict_eff" 0 0
+        fi
+        log "nft-страховка установлена для $nft_ip (unit: tcp-fingerprint-nft)${ipid_flag:+, IP ID}${stealth_eff:+, stealth}"
+    else
+        warn "не удалось определить исходящий IP — nft-страховка/IP ID/stealth пропущены"
     fi
 
     log "пресет '$preset' применён и сохранён ($SYSCTL_FILE)"
+    [ "$stealth_eff" = "1" ] && log "STEALTH ВКЛ: ping и пробы портов на ${nft_ip:-exit-ip} не отвечают (отключить: apply <preset> --no-stealth)"
     echo -e "${C_G}──────────────────────────────────────────────────────────────${C_0}"
     echo -e "${C_G}  Настройки применены и уже действуют.${C_0}"
     echo -e "${C_Y}  Рекомендуется перезагрузить сервер (${C_0}${C_G}reboot${C_0}${C_Y}), чтобы убедиться,${C_0}"
@@ -516,6 +625,13 @@ cmd_status() {
     echo "файл:   ${SYSCTL_FILE} $([ -f "$SYSCTL_FILE" ] && echo '[есть]' || echo '[нет]')"
     [ -f "$EXITIP_FILE" ] && echo "exit-ip: $(cat "$EXITIP_FILE")"
     [ -f "$MSSSTRICT_FILE" ] && echo "mss-strict: вкл (MSS 1460 форсируется nft)"
+    local stealth_txt="выкл"
+    if [ -f "$NFT_FILE" ] && grep -q 'echo-request' "$NFT_FILE" 2>/dev/null; then
+        stealth_txt="вкл (активна в nft)"
+    elif [ -f "$STEALTH_FILE" ]; then
+        [ "$(cat "$STEALTH_FILE")" = "1" ] && stealth_txt="вкл (запомнено, применится при apply)" || stealth_txt="выкл"
+    fi
+    echo "stealth: $stealth_txt"
     [ -f "$UNIT_FILE" ] && echo "nft-unit: $(systemctl is-active tcp-fingerprint-nft.service 2>/dev/null)"
     echo "--- текущие значения ядра ---"
     echo "net.ipv4.ip_default_ttl = $(sysctl_get net.ipv4.ip_default_ttl)"
@@ -523,6 +639,7 @@ cmd_status() {
     echo "net.ipv4.tcp_ecn        = $(sysctl_get net.ipv4.tcp_ecn)"
     echo "net.ipv4.tcp_sack       = $(sysctl_get net.ipv4.tcp_sack)"
     echo "net.ipv4.tcp_rmem       = $(sysctl_get net.ipv4.tcp_rmem | tr '\t' ' ')"
+    echo "net.ipv4.ip_local_port_range = $(sysctl_get net.ipv4.ip_local_port_range | tr '\t' ' ')"
     echo "net.core.rmem_max       = $(sysctl_get net.core.rmem_max)"
     echo "MTU (default route)     = $(detect_mtu)"
     if [ -f "$ORIG_FILE" ]; then
@@ -546,11 +663,11 @@ cmd_verify() {
     [ "$preset" = "none" ] && die "пресет не применён (сначала apply)"
     [ -z "$ip" ] && [ -f "$EXITIP_FILE" ] && ip="$(cat "$EXITIP_FILE")"
 
-    local meas ttl win mss ws ts ece
+    local meas ttl win mss ws ts ece id kinds sport
     meas=$(measure_syn_full "$ip" "$dst") || die "SYN не пойман — проверьте связность с $dst"
-    IFS='|' read -r ttl win mss ws ts ece <<< "$meas"
+    IFS='|' read -r ttl win mss ws ts ece id kinds sport <<< "$meas"
 
-    local e_ttl e_ts e_win e_ws e_mss sack
+    local e_ttl e_ts e_win e_ws e_mss sack e_synopts="" e_plo="" e_phi=""
     if [ "$preset" = "off" ]; then
         e_ttl=$(trim_noncomments "$ORIG_FILE" | awk '/ip_default_ttl/{print $3}')
         e_ts=$(trim_noncomments "$ORIG_FILE" | awk '/tcp_timestamps/{print $3}')
@@ -560,6 +677,8 @@ cmd_verify() {
         e_ts=$(get_preset_field "$preset" 3)
         e_win=$(get_preset_field "$preset" 4)
         e_ws=$(get_preset_field "$preset" 5)
+        e_synopts=$(get_preset_field "$preset" 9)
+        e_plo=$(get_preset_field "$preset" 7); e_phi=$(get_preset_field "$preset" 8)
     fi
     ece_exp=0   # все пресеты: не просим ECN в SYN (как Windows/Android/iOS)
     sack=$(sysctl_get net.ipv4.tcp_sack)
@@ -571,12 +690,28 @@ cmd_verify() {
         [ -n "$mtu" ] && [ "$mtu" != "1500" ] && e_mss=$((mtu-40)) || e_mss=1460
     fi
 
+    # IP ID (только windows): цепочка nft существует и юнит активен
+    local ipid_ok="" ipid_fact="native"
+    if [ "$preset" = "windows" ]; then
+        if [ -f "$NFT_FILE" ] && grep -q 'chain ipid' "$NFT_FILE" 2>/dev/null \
+           && systemctl is-active -q tcp-fingerprint-nft.service 2>/dev/null \
+           && nft list table ip tcp_fingerprint 2>/dev/null | grep -q 'chain ipid'; then
+            ipid_ok=1
+            local ipid_pkts
+            ipid_pkts=$(nft list table ip tcp_fingerprint 2>/dev/null | grep -A2 'chain ipid' | grep -oE 'packets [0-9]+' | head -1 | grep -oE '[0-9]+')
+            ipid_fact="nft: ${ipid_pkts:-0} пак.; id SYN ${id:-?}"
+        else
+            ipid_ok=0
+            ipid_fact="не найдена"
+        fi
+    fi
+
     echo -e "${C_C}=== verify (пресет: $preset, src: ${ip:-default}, MTU: $(detect_mtu "$ip")) ===${C_0}"
     local function_row; function_row() { # $1=имя $2=факт $3=ожид $4=ok?
         if [ "$4" = "1" ]; then
-            printf "%-12s факт %-10s ожид %-10s ${C_G}PASS${C_0}\n" "$1" "$2" "$3"
+            printf "%-12s факт %-24s ожид %-10s ${C_G}PASS${C_0}\n" "$1" "$2" "$3"
         else
-            printf "%-12s факт %-10s ожид %-10s ${C_R}FAIL${C_0}\n" "$1" "$2" "$3"
+            printf "%-12s факт %-24s ожид %-10s ${C_R}FAIL${C_0}\n" "$1" "$2" "$3"
         fi
     }
     function_row "TTL" "$ttl" "${e_ttl:-*}" "$([ "$ttl" = "${e_ttl:-}" ] && echo 1 || echo 0)"
@@ -586,6 +721,16 @@ cmd_verify() {
     function_row "ECN(ECE)" "$ece" "$ece_exp" "$([ "$ece" = "$ece_exp" ] && echo 1 || echo 0)"
     function_row "sack" "$sack" "1" "$([ "$sack" = "1" ] && echo 1 || echo 0)"
     function_row "mss" "$mss" "$e_mss" "$([ "$mss" = "$e_mss" ] && echo 1 || echo 0)"
+    local opts_ok=0 ports_ok=0
+    if [ "$preset" != "off" ]; then
+        [ "$kinds" = "$e_synopts" ] && opts_ok=1
+        case "$sport" in ''|"?"*) ports_ok=0 ;; *)
+            [ "$sport" -ge "$e_plo" ] 2>/dev/null && [ "$sport" -le "$e_phi" ] 2>/dev/null && ports_ok=1 ;;
+        esac
+        function_row "опцииSYN" "${kinds:-?}" "$e_synopts" "$opts_ok"
+        function_row "порты" "${sport:-?}" "$e_plo-$e_phi" "$ports_ok"
+        function_row "ip-id" "$ipid_fact" "активна" "${ipid_ok:-0}"
+    fi
     echo -e "${C_D}живая проверка JA4T: https://browserleaks.com/ip (TCP/IP Fingerprint)${C_0}"
     # код возврата: 0 если всё сошлось (return, не exit — чтобы не убивать меню)
     local rc=0
@@ -595,6 +740,13 @@ cmd_verify() {
     [ "$ece" = "0" ] || rc=1
     [ "$sack" = "1" ] || rc=1
     [ "$mss" = "$e_mss" ] || rc=1
+    if [ "$preset" != "off" ]; then
+        [ "$opts_ok" = "1" ]  || rc=1
+        [ "$ports_ok" = "1" ] || rc=1
+    fi
+    if [ "$preset" = "windows" ]; then
+        [ "$ipid_ok" = "1" ] || rc=1
+    fi
     return $rc
 }
 
@@ -675,31 +827,44 @@ Debian 12/13, работает из pipа или после установки �
 Запуск без аргументов в терминале показывает интерактивное меню.
 
 Команды:
-  apply <windows|android|iphone|off> [--exit-ip IP] [--mss-strict] [-y]
+  apply <windows|android|iphone|off> [--exit-ip IP] [--mss-strict]
+        [--stealth|--no-stealth] [-y]
         Применить пресет. --exit-ip — выходящий IP ноды: включает nft-страховку
-        TTL именно для него и калибровку окна с этого источника.
-        --mss-strict — форсировать MSS 1460 через nft (нужен --exit-ip),
-        полезно при MTU интерфейса != 1500.
+        TTL/IP ID/stealth именно для него и калибровку окна с этого источника
+        (без него берётся source default-маршрута).
+        --mss-strict — форсировать MSS 1460 через nft, полезно при MTU != 1500.
+        stealth — по умолчанию ВКЛ: входящие SYN/новый UDP/ping на exit IP
+        молча дропаются, как это выглядит у Windows за роутером (~99% машин).
+        --no-stealth отключает. На IP со слушающими сервисами stealth не
+        включается (проверка ss -tln). stealth НЕ трогает исходящий трафик.
   verify [--ip X.X.X.X] [--dst HOST]
-        Захватить живой SYN и сверить TTL/окно/wscale/timestamps/ECN/SACK/MSS.
+        Захватить живой SYN и сверить TTL/окно/wscale/timestamps/ECN/SACK/MSS,
+        порядок опций SYN, исходящий порт (диапазон пресета) и IP ID (windows).
   status            Текущее состояние, значения ядра, оригиналы.
   install           Скопировать скрипт в /usr/local/sbin (появится команда tcp-fingerprint).
   uninstall [-y]    Вернуть оригинальные настройки и удалить ВСЁ, включая установленную
                     копию /usr/local/sbin/tcp-fingerprint.
   help              Эта справка.
 
-Зависимости: ядро-утилиты (sysctl/ip/awk/grep) есть в любой Debian; nft нужен только
-для --exit-ip; tcpdump — для калибровки и verify. В меню отсутствующие пакеты
-предлагается установить прямо из скрипта; в CLI печатается команда установки.
+Зависимости: ядро-утилиты (sysctl/ip/ss/awk/grep) есть в любой Debian; nft нужен
+для --exit-ip, IP ID и stealth; tcpdump — для калибровки и verify. В меню
+отсутствующие пакеты предлагается установить прямо из скрипта; в CLI печатается
+команда установки.
 
 Пресеты (JA4T-совместимость):
-  windows  TTL 128, без TS, окно 64240, wscale 8 — полный клон Win10/11 [full]
-  android  TTL 64, TS, окно 65535, wscale 9 — стек Linux ≈ Android [full]
-  iphone   TTL 64, TS, окно 65535, wscale 4 — параметры совпадают,
-           порядок TCP-опций iOS невоспроизводим sysctl [partial]
+  windows  TTL 128, без TS, окно 64240, wscale 8, порты 49152-65535,
+           IP ID — глобальный счётчик +1/пакет [full: клон Win10/11]
+  android  TTL 64, TS, окно 65535, wscale 9, порты 32768-60999 (дефолт Linux),
+           IP ID нативный [full: стек Linux = Android]
+  iphone   TTL 64, TS, окно 65535, wscale 4 (⚠ режет скорость), порты
+           49152-65535 (как у iOS/BSD), IP ID нативный
+           [partial: порядок TCP-опций iOS невоспроизводим sysctl]
   off      восстановить оригинальные настройки сервера
 
 Важно:
+  * stealth отключает ответ на ping и пробы портов у exit IP — это норма
+    (роутеры домашних пользователей делают то же самое), но диагностику
+    учитывайте; отключить: apply <preset> --no-stealth;
   * не поднимайте tcp_rmem[2]/net.core.rmem_max выше значений пресета —
     сломается window scale (tcp_wmem скрипт сознательно не трогает);
   * wscale 4 (iphone) ограничивает окно 1MB -> скорость одного соединения
@@ -710,42 +875,81 @@ EOF
 }
 
 # ==================== интерактивное меню ====================================
+# быстрая перегенерация только nft-файла из сохранённого состояния (тумблер stealth)
+regen_nft_current() {
+    local preset ip ttl strict=0 ipid=0 stealth=1
+    preset=$(cat "$PRESET_FILE" 2>/dev/null) || return 1
+    case "$preset" in windows|android|iphone) ;; *) return 1 ;; esac
+    ip=""; [ -f "$EXITIP_FILE" ] && ip="$(cat "$EXITIP_FILE")"
+    [ -z "$ip" ] && ip="$(detect_src)"
+    [ -z "$ip" ] && { warn "не удалось определить exit IP — нечего перегенерировать"; return 1; }
+    ttl=$(get_preset_field "$preset" 2)
+    [ -f "$MSSSTRICT_FILE" ] && strict=1
+    [ "$preset" = "windows" ] && ipid=1
+    [ -f "$STEALTH_FILE" ] && stealth="$(cat "$STEALTH_FILE")"
+    if [ "$stealth" = "1" ] && has_listeners "$ip"; then
+        warn "на $ip слушают сервисы — stealth применить нельзя"; return 1
+    fi
+    ensure_nft
+    write_nft_files "$ip" "$ttl" "$strict" "$ipid" "$stealth"
+    if ! outbound_ok "$([ -f "$EXITIP_FILE" ] && cat "$EXITIP_FILE" || echo "")"; then
+        warn "связь сломалась — откатываю stealth"; write_nft_files "$ip" "$ttl" "$strict" "$ipid" 0
+    fi
+    log "nft перегенерирована для $ip (stealth: $([ "$stealth" = "1" ] && echo ВКЛ || echo ВЫКЛ))"
+}
+
 menu() {
     local ans preset
     MENU_MODE=1
     while true; do
         preset="не установлен"
         [ -f "$PRESET_FILE" ] && preset="$(cat "$PRESET_FILE")"
-        local ttl ts ecn sack rmem rmax mtu eip
+        local ttl ts ecn sack rmem rmax mtu eip stealth_txt pr
         ttl=$(sysctl_get net.ipv4.ip_default_ttl); ts=$(sysctl_get net.ipv4.tcp_timestamps)
         ecn=$(sysctl_get net.ipv4.tcp_ecn); sack=$(sysctl_get net.ipv4.tcp_sack)
         rmem=$(sysctl_get net.ipv4.tcp_rmem | tr '\t' ' '); rmax=$(sysctl_get net.core.rmem_max)
+        pr=$(sysctl_get net.ipv4.ip_local_port_range | tr '\t' '-')
         mtu=$(detect_mtu); eip="-"
         [ -f "$EXITIP_FILE" ] && eip="$(cat "$EXITIP_FILE")"
+        stealth_txt="ВКЛ"
+        [ -f "$STEALTH_FILE" ] && [ "$(cat "$STEALTH_FILE")" = "0" ] && stealth_txt="ВЫКЛ"
         echo ""
         echo -e "${C_G}╔══════════════════════════════════════════════════════════╗${C_0}"
         echo -e "${C_G}║${C_C} tcp-fingerprint v$VERSION${C_0}  пресет: ${C_Y}$preset${C_0}"
         echo -e "${C_G}╚══════════════════════════════════════════════════════════╝${C_0}"
         echo -e " ${C_D}TTL=$ttl | TS=$ts | ECN=$ecn | SACK=$sack | MTU=${mtu:-?}${C_0}"
-        echo -e " ${C_D}rmem=$rmax | exit-ip=$eip${C_0}"
+        echo -e " ${C_D}rmem=$rmax | порты=$pr | exit-ip=$eip | stealth=$stealth_txt${C_0}"
         echo ""
-        echo -e "  ${C_C}1${C_0}) Применить ${C_G}WINDOWS${C_0}  (TTL 128, без TS, окно 64240, ws 8)"
-        echo -e "  ${C_C}2${C_0}) Применить ${C_G}ANDROID${C_0}  (TTL 64, TS, окно 65535, ws 9)"
-        echo -e "  ${C_C}3${C_0}) Применить ${C_Y}IPHONE${C_0}   (TTL 64, TS, окно 65535, ws 4 — режет скорость)"
-        echo -e "  ${C_C}4${C_0}) ${C_Y}OFF${C_0} — отключить отпечаток (вернуть оригиналы)"
-        echo -e "  ${C_C}5${C_0}) Статус"
-        echo -e "  ${C_C}6${C_0}) Проверка (verify — захват живого SYN)"
-        echo -e "  ${C_C}7${C_0}) Задать выходящий IP (сейчас: $eip)"
-        echo -e "  ${C_C}8${C_0}) ${C_R}UNINSTALL${C_0} — удалить всё и вернуть оригиналы"
-        echo -e "  ${C_C}9${C_0}) Установить/обновить в /usr/local/sbin (команда tcp-fingerprint)"
+        echo -e "  ${C_C}1${C_0}) ${C_G}WINDOWS${C_0} — применить"
+        echo -e "     ${C_D}полный JA4T Win10/11: 64240_2-1-1-4-1-3_1460_8"
+        echo -e "     ${C_D}+ виндовые порты 49152-65535 + счётчик IP ID как в Windows${C_0}"
+        echo -e "  ${C_C}2${C_0}) ${C_G}ANDROID${C_0} — применить"
+        echo -e "     ${C_D}стек Linux как у Android: 64/TS/65535/ws9 — full${C_0}"
+        echo -e "  ${C_C}3${C_0}) ${C_Y}IPHONE${C_0} — применить"
+        echo -e "     ${C_D}параметры iOS (partial: порядок опций iOS невоспроизводим)"
+        echo -e "     ${C_D}⚠ режет скорость одного потока (ws 4 → окно ~1MB)${C_0}"
+        echo -e "  ${C_C}4${C_0}) ${C_Y}OFF${C_0} — отключить отпечаток"
+        echo -e "     ${C_D}вернуть исходные значения сервера, оставаясь под управлением${C_0}"
+        echo -e "  ${C_C}5${C_0}) Статус — ${C_D}значения ядра и что чем управляется${C_0}"
+        echo -e "  ${C_C}6${C_0}) Проверка (verify) — ${C_D}живой SYN: 10 полей, порядок опций, порты, IP ID${C_0}"
+        echo -e "  ${C_C}7${C_0}) Выходящий IP: $eip — сменить"
+        echo -e "     ${C_D}к нему привязаны nft-страховка TTL/MSS и счётчик IP ID${C_0}"
+        echo -e "  ${C_C}8${C_0}) Stealth: ${stealth_txt} — переключить"
+        echo -e "     ${C_D}молча дропать входящие SYN/UDP/ping на exit-ip — как у Windows"
+        echo -e "     ${C_D}за роутером (~99% машин). Выключить, если нужен ping/сервис на нём${C_0}"
+        echo -e "  ${C_C}9${C_0}) Установить в /usr/local/sbin"
+        echo -e "     ${C_D}после этого команда tcp-fingerprint доступна из любого места${C_0}"
+        echo -e "  ${C_C}U${C_0}) ${C_R}UNINSTALL${C_0} — удалить всё и вернуть оригиналы"
         echo -e "  ${C_C}0${C_0}) Выход"
         printf "Выбор: "
         read -r ans
+        local sflag="--stealth"
+        [ -f "$STEALTH_FILE" ] && [ "$(cat "$STEALTH_FILE")" = "0" ] && sflag="--no-stealth"
         case "$ans" in
             1|2|3)
                 local p; [ "$ans" = "1" ] && p=windows; [ "$ans" = "2" ] && p=android; [ "$ans" = "3" ] && p=iphone
-                local extra=""
-                [ "$eip" != "-" ] && extra="--exit-ip $eip"
+                local extra="$sflag"
+                [ "$eip" != "-" ] && extra="--exit-ip $eip $sflag"
                 # под-оболочка: любой die внутри не выкидывает из меню
                 ( ASSUME_YES=1 cmd_apply "$p" $extra )
                 ;;
@@ -761,14 +965,34 @@ menu() {
                     case "$preset" in
                         windows|android|iphone)
                             log "переприменяю пресет $preset с новым exit-ip..."
-                            ( ASSUME_YES=1 cmd_apply "$preset" --exit-ip "$newip" )
+                            ( ASSUME_YES=1 cmd_apply "$preset" --exit-ip "$newip" "$sflag" )
                             ;;
                     esac
                 fi
                 ;;
-            8) ( cmd_uninstall ) ;;
+            8)
+                local cur=1 new=0
+                [ -f "$STEALTH_FILE" ] && cur="$(cat "$STEALTH_FILE")"
+                [ "$cur" = "0" ] && new=1
+                echo "$new" > "$STEALTH_FILE"
+                preset="$(cat "$PRESET_FILE" 2>/dev/null || echo none)"
+                case "$preset" in
+                    windows|android|iphone)
+                        if [ -f "$NFT_FILE" ]; then
+                            ( regen_nft_current )
+                        else
+                            local extra="$sflag"
+                            [ "$eip" != "-" ] && extra="--exit-ip $eip $sflag"
+                            log "переприменяю пресет $preset со stealth=$new..."
+                            ( ASSUME_YES=1 cmd_apply "$preset" $extra )
+                        fi
+                        ;;
+                    *) log "stealth = $new (применится при следующем apply)" ;;
+                esac
+                ;;
+            U|u|у|У) ( cmd_uninstall ) ;;
             9) ( cmd_install ) ;;
-            0|q|Q) echo "Выход."; return 0 ;;
+            0|q|Q|й|Й) echo "Выход."; return 0 ;;
             *) echo -e "${C_R}нет такого пункта${C_0}" ;;
         esac
         printf "%s" "Нажмите Enter..."

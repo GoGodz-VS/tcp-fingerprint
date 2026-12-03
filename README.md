@@ -1,7 +1,8 @@
 # tcp-fingerprint
 
 Управляемый TCP/IP-отпечаток сервера под выбранную ОС — Debian 12 / 13, bash, без установки
-(кроме `tcpdump` для встроенной верификации — меню предложит поставить его само).
+(кроме `tcpdump` для верификации и `nftables` для IP ID/stealth — меню предложит поставить
+их само).
 
 Скрипт заставляет **исходящий** TCP-трафик сервера выглядеть для пассивных детекторов
 (DPI-системы, p0f, JA4T, browserleaks и т.п.) как трафик Windows, Android или iPhone.
@@ -53,12 +54,12 @@ TTL именно для него и калибровку окна с него к
 
 ## Пресеты
 
-| Пресет | TTL | Timestamps | Окно SYN | WScale | Совпадение с реальной ОС |
-|---|---|---|---|---|---|
-| `windows` | 128 | нет | 64240 | 8 | **full** — JA4T неотличим от Win10/11: `64240_2-1-1-4-1-3_1460_8` |
-| `android` | 64 | да | 65535 | 9 | **full** — стек Linux ≈ Android, порядок опций совпадает |
-| `iphone`  | 64 | да | 65535 | 4 | **partial** — параметры совпадают, но порядок TCP-опций iOS (`mss,nop,ws,nop,nop,ts,sok,eol`) невоспроизводим через sysctl |
-| `off` | — | — | — | — | восстановить оригинальные настройки сервера |
+| Пресет | TTL | Timestamps | Окно SYN | WScale | Порты (ephemeral) | IP ID | Совпадение с реальной ОС |
+|---|---|---|---|---|---|---|---|
+| `windows` | 128 | нет | 64240 | 8 | 49152-65535 | глобальный счётчик +1/пакет | **full** — JA4T неотличим от Win10/11: `64240_2-1-1-4-1-3_1460_8` |
+| `android` | 64 | да | 65535 | 9 | 32768-60999 | нативный (не трогаем) | **full** — стек Linux ≈ Android, порядок опций совпадает |
+| `iphone`  | 64 | да | 65535 | 4 | 49152-65535 | нативный (не трогаем) | **partial** — параметры совпадают, но порядок TCP-опций iOS (`mss,nop,ws,nop,nop,ts,sok,eol`) невоспроизводим через sysctl |
+| `off` | — | — | — | — | — | — | восстановить оригинальные настройки сервера |
 
 Эталоны: живые замеры (browserleaks JA4T) + база сигнатур [p0f](https://github.com/p0f/p0f)
 и описание [JA4T (FoxIO)](https://foxio.io/blog/ja4t-tcp-fingerprinting).
@@ -71,9 +72,9 @@ TTL именно для него и калибровку окна с него к
 
 ```
 tcp-fingerprint                                   # интерактивное меню (только в TTY)
-tcp-fingerprint apply <windows|android|iphone|off> [--exit-ip IP] [--mss-strict] [-y]
-tcp-fingerprint status                            # текущий пресет и значения ядра
-tcp-fingerprint verify [--ip IP]                  # захват живого SYN, сверка (PASS/FAIL)
+tcp-fingerprint apply <windows|android|iphone|off> [--exit-ip IP] [--mss-strict] [--stealth|--no-stealth] [-y]
+tcp-fingerprint status                            # текущий пресет, значения ядра, stealth
+tcp-fingerprint verify [--ip IP]                  # захват живого SYN, сверка 10 полей (PASS/FAIL)
 tcp-fingerprint install                           # установить в /usr/local/sbin
 tcp-fingerprint uninstall [-y]                    # вернуть всё как было и удалить файлы
 ```
@@ -82,8 +83,17 @@ tcp-fingerprint uninstall [-y]                    # вернуть всё как
 MTU интерфейса ≠ 1500: без него SYN рекламирует MSS = MTU−40 и отпечаток неполный.
 При MTU ≠ 1500 без `--mss-strict` скрипт предупредит.
 
-`verify` сверяет 7 полей: TTL, окно, wscale, timestamps, ECN-флаги, SACK, MSS — и сам
-сбрасывает кэш `ip tcp_metrics` (иначе старый wscale кэшируется по хостам-получателям).
+`--stealth` / `--no-stealth` — **по умолчанию ВКЛ**: входящие SYN/новый UDP/ping на exit IP
+молча дропаются, как это выглядит у Windows за роутером (тишина снаружи — у ~99% реальных
+Windows-машин: 90% сидят за NAT-роутерами, остальные — с Defender Firewall). Правило действует
+только на трафик **к exit IP**: исходящий трафик и сервисы на других адресах сервера не
+задеваются. На IP со слушающими сервисами stealth не включается (проверка `ss -tln` при apply).
+Нюанс: при включённом stealth exit IP перестаёт отвечать на ping — учтите в диагностике.
+
+`verify` сверяет 10 полей: TTL, окно, wscale, timestamps, ECN-флаги, SACK, MSS, **порядок
+опций SYN**, **исходящий порт** (диапазон пресета) и **IP ID** (для `windows` — активность
+nft-счётчика). Скрипт сам сбрасывает кэш `ip tcp_metrics` (иначе старый wscale кэшируется
+по хостам-получателям).
 
 ## Сетевая активность (что уходит наружу)
 
@@ -110,8 +120,9 @@ TCPF_DST=example.com wget -qO- ... | bash -s -- apply windows -y
 ## Зависимости
 
 - **Ядро-утилиты** (`sysctl`, `ip`, `awk`, `grep`) — есть в любой Debian 12/13
-- **nft** — нужен только для nft-страховки (`--exit-ip`); в меню отсутствующий пакет
-  предлагается установить прямо из скрипта, в CLI печатается команда установки
+- **nft** — нужен для nft-страховки (`--exit-ip`), счётчика IP ID (пресет `windows`)
+  и stealth; в меню отсутствующий пакет предлагается установить прямо из скрипта,
+  в CLI печатается команда установки
 - **tcpdump** — для калибровки окна и verify; та же логика: меню предложит установить,
   CLI подскажет `sudo apt-get install -y tcpdump` (или запустите с `-y` — поставится сам)
 
@@ -126,6 +137,9 @@ TCPF_DST=example.com wget -qO- ... | bash -s -- apply windows -y
 | Окно в SYN | `net.ipv4.tcp_rmem[1]`, **автокалибровка** по фактическому SYN | 6.12 |
 | Window Scale | `max(tcp_rmem[2], net.core.rmem_max)` → `ilog2(space)−15`: ws8→8MB, ws9→16MB, ws4→512KB | 6.12 |
 | MSS | из MTU (1500 → 1460); при `--mss-strict` — nft `tcp option maxseg size set 1460` | 6.12 |
+| Порты (ephemeral) | `net.ipv4.ip_local_port_range`: Windows/iOS 49152-65535, Android = дефолт Linux 32768-60999 | 6.12 |
+| IP ID | для `windows` — nft-правило: глобальный счётчик +1/пакет на exit IP (у ядра Linux он per-destination, у Windows — общий на всё); Android/iOS и так per-flow — не трогается | 6.12 |
+| Stealth | nft input-цепочка на exit IP: молча дропать голый SYN / новый UDP / ping (по умолчанию ВКЛ, `--no-stealth` отключает) | 6.12 |
 
 Не воспроизводится в принципе (вшито в ядро): порядок TCP-опций и EOL-выравнивание,
 паттерн IP ID, тайминги PSH/ACK.
@@ -133,8 +147,10 @@ TCPF_DST=example.com wget -qO- ... | bash -s -- apply windows -y
 Управляемые файлы (все удаляются при `uninstall`):
 
 - `/etc/sysctl.d/99-zz-tcp-fingerprint.conf` — имя выбрано так, чтобы грузиться **последним**
-- `/etc/tcp-fingerprint.nft` + `tcp-fingerprint-nft.service` — страховка TTL/MSS на exit IP
-  (таблица семейства `ip`, не `inet`: установка TCP-опций в inet-таблице ядром не поддерживается)
+  (включая порт-диапазон; конфликтующие ключи в чужих sysctl-файлах нейтрализуются с бэкапом)
+- `/etc/tcp-fingerprint.nft` + `tcp-fingerprint-nft.service` — страховка TTL/MSS, счётчик
+  IP ID и stealth на exit IP (таблица семейства `ip`, не `inet`: установка TCP-опций в
+  inet-таблице ядром не поддерживается)
 - `/var/lib/tcp-fingerprint/` — оригинальные значения, текущий пресет, бэкапы чужих конфигов
 
 Скрипт **не трогает**: sshd, fail2ban, docker, `tcp_wmem`, nft-таблицы других сервисов
@@ -152,7 +168,7 @@ sysctl-файлах комментируются с бэкапом и восст
 ## Проверка результата
 
 ```bash
-tcp-fingerprint verify
+tcp-fingerprint verify    # 10 полей: TTL/окно/wscale/TS/ECN/SACK/MSS + порядок опций + порты + IP ID
 ```
 или живьём: открыть `https://browserleaks.com/ip` → секция *TCP/IP Fingerprint*
 (поле *OS* и *JA4T*; для `windows` сайт должен показывать **Windows**).
