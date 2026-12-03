@@ -257,8 +257,9 @@ measure_syn_full() {
     # порядок kinds опций SYN: mss=2 nop=1 wscale=3 sackOK=4 ts=8 eol=0
     kinds=$(echo "$line2" | grep -oE 'options \[[^]]*\]' | sed -E 's/^options \[//; s/\]$//' \
         | tr ',' '\n' | sed -E 's/^[[:space:]]+//' \
-        | awk '{ if ($1=="mss") k=2; else if ($1=="nop") k=1; else if ($1=="wscale") k=3;
-                else if ($1=="sackOK") k=4; else if ($1=="ts") k=8; else if ($1=="eol") k=0; else k="?" }
+        | awk '{ t = tolower($1)
+                 if (t=="mss") k=2; else if (t=="nop") k=1; else if (t=="wscale") k=3;
+                 else if (t=="sackok") k=4; else if (t=="ts") k=8; else if (t=="eol") k=0; else k="?" }
                { s = (s=="" ? "" : s "-") k } END { print s }')
     echo "${ttl:-?}|${win:-?}|${mss:-?}|${ws:-?}|$ts|$ece|${id:-?}|${kinds:-?}|${sport:-?}"
 }
@@ -732,8 +733,8 @@ cmd_verify() {
         esac
         function_row "опцииSYN" "${kinds:-?}" "$e_synopts" "$opts_ok"
         function_row "порты" "${sport:-?}" "$e_plo-$e_phi" "$ports_ok"
-        function_row "ip-id" "$ipid_fact" "активна" "${ipid_ok:-0}"
     fi
+    [ "$preset" = "windows" ] && function_row "ip-id" "$ipid_fact" "активна" "$ipid_ok"
     echo -e "${C_D}живая проверка JA4T: https://browserleaks.com/ip (TCP/IP Fingerprint)${C_0}"
     # код возврата: 0 если всё сошлось (return, не exit — чтобы не убивать меню)
     local rc=0
