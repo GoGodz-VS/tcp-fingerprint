@@ -32,8 +32,10 @@
 # ============================================================================
 set -u
 
-VERSION="1.2.1"
+VERSION="1.3.0"
 NAME="tcp-fingerprint"
+RAW_URL="https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh"
+MENU_MODE=0   # 1 когда действие вызвано из интерактивного меню
 
 # --- управляемые файлы ------------------------------------------------------
 # 99-zz-* грузится systemd-sysctl ПОСЛЕДНИМ — перебивает чужие sysctl.d-файлы
@@ -108,21 +110,64 @@ detect_mtu() {
 }
 
 # ============================ зависимости ===================================
+# Ядро (есть в любой Debian 12/13): sysctl, ip, awk, grep — отсутствие
+# означает нестандартную систему; die с подсказкой.
 ensure_tools() {
-    for c in sysctl ip nft awk grep; do
-        command -v "$c" >/dev/null || die "нет утилиты: $c"
+    for c in sysctl ip awk grep; do
+        command -v "$c" >/dev/null || die "нет утилиты '$c' — установите: apt-get install -y iproute2 gawk procps"
     done
 }
 
+# nft — нужен только для nft-страховки (apply --exit-ip / переключения пресетов с ней).
+# В меню предлагается установка, в CLI — подсказка.
+ensure_nft() {
+    command -v nft >/dev/null 2>&1 && return 0
+    if apt_get_offer_install nftables "nftables (нужен для TTL/MSS-страховки на exit IP)"; then
+        return 0
+    fi
+    die "нет nft. Установите: sudo apt-get install -y nftables  (или запустите без --exit-ip)"
+}
+
+# tcpdump — нужен для калибровки окна и verify.
+# В меню предлагается установка, в CLI — подсказка. $1=1 — без вопросов (-y).
 ensure_tcpdump() { # $1 = авто-установка без вопросов (1/0)
     if command -v tcpdump >/dev/null 2>&1; then return 0; fi
-    if [ "${1:-0}" = "1" ] || [ "${ASSUME_YES:-0}" = "1" ]; then
-        log "устанавливаю tcpdump..."
-        DEBIAN_FRONTEND=noninteractive apt-get install -y tcpdump >/dev/null 2>&1 \
-            || die "не удалось установить tcpdump (apt-get install tcpdump)"
-    else
-        die "для verify нужен tcpdump: apt-get install tcpdump (или повторите с -y)"
+    if apt_get_offer_install tcpdump "tcpdump (нужен для калибровки окна и verify)" "${1:-0}"; then
+        return 0
     fi
+    die "нет tcpdump. Установите: sudo apt-get install -y tcpdump  — и повторите команду"
+}
+
+# Единая логика установки пакета:
+#   $1=пакет  $2=зачем  $3=1 - ставить без вопросов (-y)
+# Возвращает 0 если пакет установлен, 1 если пользователь отказался/нет возможности.
+apt_get_offer_install() {
+    local pkg="$1" why="$2" force="${3:-0}"
+    if [ "$force" = "1" ] || [ "${ASSUME_YES:-0}" = "1" ]; then
+        log "устанавливаю $pkg..."
+        DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg" >/dev/null 2>&1 \
+            && command -v "$pkg" >/dev/null 2>&1 \
+            || { warn "не удалось установить $pkg"; return 1; }
+        log "$pkg установлен"
+        return 0
+    fi
+    if [ "$MENU_MODE" = "1" ] && [ -t 0 ]; then
+        printf "%s требуется пакет %s. Установить сейчас? [Y/n] " "$why" "$pkg"
+        read -r ans
+        case "$ans" in n|N|no|Нет|нет)
+            printf "%s\n" "${C_Y}отменено. Поставить вручную: sudo apt-get install -y $pkg${C_0}"
+            return 1 ;;
+        esac
+        log "устанавливаю $pkg..."
+        apt-get install -y "$pkg" >/dev/null 2>&1 && command -v "$pkg" >/dev/null 2>&1 \
+            || { warn "не удалось установить $pkg"; return 1; }
+        log "$pkg установлен"
+        return 0
+    fi
+    # CLI без -y: только подсказка
+    printf "%s требуется пакет %s.\nУстановите: sudo apt-get install -y %s  (или повторите с -y)\n" \
+        "$why" "$pkg" "$pkg" >&2
+    return 1
 }
 
 # ==================== замер SYN (для калибровки/verify) ======================
@@ -408,7 +453,7 @@ cmd_apply() {
     local src=""
     [ -n "$exit_ip" ] && src="$exit_ip"
     [ -z "$src" ] && [ -f "$EXITIP_FILE" ] && src="$(cat "$EXITIP_FILE")"
-    ensure_tcpdump 0
+    ensure_tcpdump
     log "калибрую окно под $p_win байт (wscale $p_ws)${src:+, источник $src}..."
     local rmem1 rmem2
     rmem2=$space
@@ -425,6 +470,9 @@ cmd_apply() {
     [ "$rb_ecn" = "2" ] || warn "tcp_ecn не применился (получено '$rb_ecn' вместо '2') — LXC/OpenVZ read-only?"
 
     # TTL/MSS-страховка через nft (по выходящему IP)
+    if [ -n "$exit_ip" ] || [ -f "$EXITIP_FILE" ]; then
+        ensure_nft
+    fi
     if [ -n "$exit_ip" ]; then
         echo "$exit_ip" > "$EXITIP_FILE"
         write_nft_files "$exit_ip" "$p_ttl" "$mss_strict"
@@ -472,7 +520,7 @@ cmd_verify() {
             *) die "неизвестный аргумент: $1" ;;
         esac
     done
-    need_root; ensure_tools; ensure_tcpdump "${ASSUME_YES:-0}"
+    need_root; ensure_tools; ensure_tcpdump
     local preset="none"
     [ -f "$PRESET_FILE" ] && preset="$(cat "$PRESET_FILE")"
     [ "$preset" = "none" ] && die "пресет не применён (сначала apply)"
@@ -553,6 +601,42 @@ cmd_uninstall() {
     log "сам скрипт ($(command -v $NAME 2>/dev/null || echo '/usr/local/sbin/tcp-fingerprint')) удалите вручную при желании"
 }
 
+cmd_install() {
+    local dest="/usr/local/sbin/tcp-fingerprint"
+    need_root
+    local self="${BASH_SOURCE[0]}"
+    # запущен из файла (не из pipа) и это точно наш скрипт — просто копируем
+    if [ -n "$self" ] && [ "$self" != "$dest" ] && [ -f "$self" ] \
+       && grep -q "tcp-fingerprint" "$self" 2>/dev/null; then
+        cp "$self" "$dest" && chmod 755 "$dest"
+        log "установлено: $dest — теперь доступна команда: tcp-fingerprint"
+        return 0
+    fi
+    # pip-режим или самообновление — скачиваем свежую версию во временный файл,
+    # заменяем установленную копию ТОЛЬКО при успехе (чтобы не сломать рабочую)
+    local tmp; tmp=$(mktemp)
+    log "скачиваю: $RAW_URL"
+    if command -v wget >/dev/null 2>&1; then
+        wget -qO "$tmp" "$RAW_URL" 2>/dev/null
+    elif command -v curl >/dev/null 2>&1; then
+        curl -fsSL -o "$tmp" "$RAW_URL" 2>/dev/null
+    else
+        rm -f "$tmp"
+        die "нет ни wget, ни curl. Установите: sudo apt-get install -y wget"
+    fi
+    if [ -f "$tmp" ] && grep -q "tcp-fingerprint" "$tmp"; then
+        mv "$tmp" "$dest" && chmod 755 "$dest"
+        log "установлено/обновлено: $dest — команда: tcp-fingerprint"
+    else
+        rm -f "$tmp"
+        if [ -f "$dest" ]; then
+            warn "скачивание не удалось (репозиторий приватный? нужен header с PAT) — установленная копия $dest не тронута"
+        else
+            die "скачивание не удалось (репозиторий приватный? используйте header с PAT или скопируйте файл вручную)"
+        fi
+    fi
+}
+
 cmd_help() {
     cat <<EOF
 tcp-fingerprint v$VERSION — TCP/IP-отпечаток сервера под выбранную ОС
@@ -568,8 +652,13 @@ Debian 12/13, работает из pipа или после установки �
   verify [--ip X.X.X.X] [--dst HOST]
         Захватить живой SYN и сверить TTL/окно/wscale/timestamps/ECN/SACK/MSS.
   status            Текущее состояние, значения ядра, оригиналы.
+  install           Скопировать скрипт в /usr/local/sbin (появится команда tcp-fingerprint).
   uninstall [-y]    Вернуть оригинальные настройки и удалить все файлы скрипта.
   help              Эта справка.
+
+Зависимости: ядро-утилиты (sysctl/ip/awk/grep) есть в любой Debian; nft нужен только
+для --exit-ip; tcpdump — для калибровки и verify. В меню отсутствующие пакеты
+предлагается установить прямо из скрипта; в CLI печатается команда установки.
 
 Пресеты (JA4T-совместимость):
   windows  TTL 128, без TS, окно 64240, wscale 8 — полный клон Win10/11 [full]
@@ -591,6 +680,7 @@ EOF
 # ==================== интерактивное меню ====================================
 menu() {
     local ans preset
+    MENU_MODE=1
     while true; do
         preset="не установлен"
         [ -f "$PRESET_FILE" ] && preset="$(cat "$PRESET_FILE")"
@@ -615,6 +705,7 @@ menu() {
         echo -e "  ${C_C}6${C_0}) Проверка (verify — захват живого SYN)"
         echo -e "  ${C_C}7${C_0}) Задать выходящий IP (сейчас: $eip)"
         echo -e "  ${C_C}8${C_0}) ${C_R}UNINSTALL${C_0} — удалить всё и вернуть оригиналы"
+        echo -e "  ${C_C}9${C_0}) Установить/обновить в /usr/local/sbin (команда tcp-fingerprint)"
         echo -e "  ${C_C}0${C_0}) Выход"
         printf "Выбор: "
         read -r ans
@@ -644,6 +735,7 @@ menu() {
                 fi
                 ;;
             8) ( cmd_uninstall ) ;;
+            9) ( cmd_install ) ;;
             0|q|Q) echo "Выход."; return 0 ;;
             *) echo -e "${C_R}нет такого пункта${C_0}" ;;
         esac
@@ -666,11 +758,12 @@ main() {
     fi
     shift
     case "$cmd" in
-        apply)      cmd_apply "$@" ;;
-        status)     cmd_status ;;
-        verify)     ASSUME_YES=${ASSUME_YES:-0}; cmd_verify "$@" ;;
-        off)        cmd_apply off "$@" ;;
+        apply)      need_root; ensure_tools; cmd_apply "$@" ;;
+        status)     need_root; ensure_tools; cmd_status ;;
+        verify)     ASSUME_YES=${ASSUME_YES:-0}; need_root; ensure_tools; cmd_verify "$@" ;;
+        off)        need_root; ensure_tools; cmd_apply off "$@" ;;
         uninstall)  cmd_uninstall "$@" ;;
+        install)    cmd_install ;;
         help|--help|-h) cmd_help ;;
         --version|-v) echo "$NAME v$VERSION" ;;
         menu)       need_root; ensure_tools; menu ;;

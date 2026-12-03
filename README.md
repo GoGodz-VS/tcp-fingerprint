@@ -1,7 +1,7 @@
 # tcp-fingerprint
 
-Управляемый TCP/IP-отпечаток сервера под выбранную ОС — Debian 12 / 13, bash, без зависимостей
-(кроме `tcpdump` для встроенной верификации, ставится по запросу).
+Управляемый TCP/IP-отпечаток сервера под выбранную ОС — Debian 12 / 13, bash, без установки
+(кроме `tcpdump` для встроенной верификации — меню предложит поставить его само).
 
 Скрипт заставляет **исходящий** TCP-трафик сервера выглядеть для пассивных детекторов
 (DPI-системы, p0f, JA4T, browserleaks и т.п.) как трафик Windows, Android или iPhone.
@@ -10,21 +10,39 @@
 
 ## Быстрый старт (одна команда, без установки)
 
+Основной downloader — `wget`: в Debian 12/13 он ставится по умолчанию (приоритет important),
+в отличие от curl. Репозиторий открытый:
+
 ```bash
-# приватный репозиторий: подставьте свой fine-grained PAT (право Contents: Read/Write)
-curl -fsSL -H "Authorization: Bearer <PAT>" \
-  https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh \
+wget -qO- https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh \
   | bash -s -- apply windows --exit-ip 203.0.113.10 -y
 
-# если репозиторий публичный — короче:
+# то же через curl, если wget по какой-то причине нет:
 curl -fsSL https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh \
+  | bash -s -- apply windows --exit-ip 203.0.113.10 -y
+```
+
+**Приватный репозиторий** — добавьте header с fine-grained PAT (Contents: Read):
+
+```bash
+wget -qO- --header="Authorization: Bearer <PAT>" https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh \
   | bash -s -- apply windows --exit-ip 203.0.113.10 -y
 ```
 
 `--exit-ip` — выходящий IP (если VPN-трафик уходит с конкретного адреса): включает nft-страховку
 TTL именно для него и калибровку окна с него как источника.
 
-Запуск **без аргументов в терминале** открывает интерактивное цветное меню (apply/status/verify/uninstall).
+## Два режима: «без установки» и «установлен»
+
+- **Одноразово (pipа)**: `wget -qO- ... | bash -s -- <команда>` — скачалось, выполнилось,
+  в системе не осталось ничего (только применённые настройки).
+- **Установленно**: `bash tcp-fingerprint.sh install` копирует скрипт в `/usr/local/sbin/tcp-fingerprint`
+  — после этого доступна команда `tcp-fingerprint` из любого места. Меню (запуск без аргументов)
+  тоже умеет устанавливать/обновлять (пункт 9). `uninstall` удаляет настройки; сам файл скрипта
+  из `/usr/local/sbin` при желании удаляется вручную.
+
+Запуск **без аргументов в терминале** открывает интерактивное цветное меню
+(apply/status/verify/uninstall/install).
 
 ## Пресеты
 
@@ -49,6 +67,7 @@ tcp-fingerprint                                   # интерактивное �
 tcp-fingerprint apply <windows|android|iphone|off> [--exit-ip IP] [--mss-strict] [-y]
 tcp-fingerprint status                            # текущий пресет и значения ядра
 tcp-fingerprint verify [--ip IP]                  # захват живого SYN, сверка (PASS/FAIL)
+tcp-fingerprint install                           # установить в /usr/local/sbin
 tcp-fingerprint uninstall [-y]                    # вернуть всё как было и удалить файлы
 ```
 
@@ -58,6 +77,14 @@ MTU интерфейса ≠ 1500: без него SYN рекламирует MS
 
 `verify` сверяет 7 полей: TTL, окно, wscale, timestamps, ECN-флаги, SACK, MSS — и сам
 сбрасывает кэш `ip tcp_metrics` (иначе старый wscale кэшируется по хостам-получателям).
+
+## Зависимости
+
+- **Ядро-утилиты** (`sysctl`, `ip`, `awk`, `grep`) — есть в любой Debian 12/13
+- **nft** — нужен только для nft-страховки (`--exit-ip`); в меню отсутствующий пакет
+  предлагается установить прямо из скрипта, в CLI печатается команда установки
+- **tcpdump** — для калибровки окна и verify; та же логика: меню предложит установить,
+  CLI подскажет `sudo apt-get install -y tcpdump` (или запустите с `-y` — поставится сам)
 
 ## Что именно делает скрипт
 
@@ -82,8 +109,8 @@ MTU интерфейса ≠ 1500: без него SYN рекламирует MS
 - `/var/lib/tcp-fingerprint/` — оригинальные значения, текущий пресет, бэкапы чужих конфигов
 
 Скрипт **не трогает**: sshd, fail2ban, docker, `tcp_wmem`, чужие nft-таблицы (sniwatch/nodeguard).
-Конфликтующие ключи в чужих sysctl-файлах (например `99-tuning.conf` от установщика панели)
-комментируются с бэкапом и восстанавливаются при `off`/`uninstall`.
+Конфликтующие ключи в чужих sysctl-файлах комментируются с бэкапом и восстанавливаются
+при `off`/`uninstall`.
 
 ## Ограничения сред виртуализации
 
@@ -111,4 +138,4 @@ tcp-fingerprint uninstall -y     # вернуть всё и удалить фа�
 ## Совместимость
 
 Debian 12 (bookworm, ядро 6.1) и Debian 13 (trixie, ядро 6.12). systemd + nftables обязательны.
-Требуется root. Тестировано на реальном сервере с Docker/Remnawave-node/nginx/nftables-sniwatch.
+Требуется root. Тестировано на реальном сервере с Docker/Remnawave-node/nginx/nftables.
