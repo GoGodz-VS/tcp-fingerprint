@@ -1288,10 +1288,12 @@ run_menu_action() { # $1 = индекс 0..10
 # ==================== интерактивное меню =====================================
 # Основное — whiptail (входит в Debian 12/13 по умолчанию, Priority: important):
 # TUI-окна с рамками, стрелки + Enter, вывод действий в прокручиваемых окнах.
-# Если whiptail вдруг нет — fallback на bash-меню со стрелками (menu_bash).
+# Нюанс: newt (движок whiptail) читает клавиатуру из /dev/tty, а не из stdin —
+# поэтому whiptail используется только при живом терминале; в пайпах и скриптах
+# (TTY нет) — fallback на bash-меню со стрелками/цифрами, которое читает stdin.
 menu() {
     MENU_MODE=1
-    if command -v whiptail >/dev/null 2>&1; then
+    if command -v whiptail >/dev/null 2>&1 && [ -t 0 ] && [ -t 1 ]; then
         menu_whiptail
     else
         menu_bash
