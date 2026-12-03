@@ -33,7 +33,7 @@
 # ============================================================================
 set -u
 
-VERSION="1.3.0"
+VERSION="1.3.1"
 NAME="tcp-fingerprint"
 RAW_URL="https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh"
 MENU_MODE=0   # 1 когда действие вызвано из интерактивного меню
@@ -73,6 +73,22 @@ else
 fi
 
 # ============================ утилиты =======================================
+# confirm_yn "Вопрос?" [y|n] — да/нет с защитой от раскладки (y/у, n/н, да/нет)
+# и переспрашиванием при нераспознанном вводе. Пустой ввод = значение по умолчанию.
+confirm_yn() {
+    local q="$1" d="${2:-n}" ans
+    while true; do
+        if [ "$d" = "y" ]; then printf "%s [Y/n] " "$q"; else printf "%s [y/N] " "$q"; fi
+        read -r ans
+        [ -z "$ans" ] && ans="$d"
+        case "$ans" in
+            y|Y|yes|Yes|YES|у|У|д|Д|да|ДА|да)  return 0 ;;
+            n|N|no|No|NO|н|Н|нет|НЕТ)          return 1 ;;
+            *) printf "${C_Y}введите y (да) или n (нет): ${C_0}" ;;
+        esac
+    done
+}
+
 log()  { printf '[%s] %s\n' "$NAME" "$*"; }
 warn() { printf '[%s] ВНИМАНИЕ: %s\n' "$NAME" "$*" >&2; }
 die()  { printf '[%s] ОШИБКА: %s\n' "$NAME" "$*" >&2; exit 1; }
@@ -153,12 +169,10 @@ apt_get_offer_install() {
         return 0
     fi
     if [ "$MENU_MODE" = "1" ] && [ -t 0 ]; then
-        printf "%s требуется пакет %s. Установить сейчас? [Y/n] " "$why" "$pkg"
-        read -r ans
-        case "$ans" in n|N|no|Нет|нет)
+        if ! confirm_yn "$why требуется пакет $pkg. Установить сейчас?" y; then
             printf "%s\n" "${C_Y}отменено. Поставить вручную: sudo apt-get install -y $pkg${C_0}"
-            return 1 ;;
-        esac
+            return 1
+        fi
         log "устанавливаю $pkg..."
         apt-get install -y "$pkg" >/dev/null 2>&1 && command -v "$pkg" >/dev/null 2>&1 \
             || { warn "не удалось установить $pkg"; return 1; }
@@ -584,9 +598,9 @@ cmd_uninstall() {
     [ "${1:-}" = "-y" ] || [ "${1:-}" = "--yes" ] && assume=1
     need_root; ensure_tools
     if [ "$assume" != "1" ] && [ "${ASSUME_YES:-0}" != "1" ]; then
-        printf "Удалить tcp-fingerprint и восстановить оригинальные настройки? [y/N] "
-        read -r ans
-        case "$ans" in y|Y|yes|Yes) ;; *) log "отменено"; return 0 ;; esac
+        if ! confirm_yn "Удалить tcp-fingerprint и восстановить оригинальные настройки?" n; then
+            log "отменено"; return 0
+        fi
     fi
     if [ -f "$ORIG_FILE" ]; then
         cp "$ORIG_FILE" "$SYSCTL_FILE"
