@@ -33,7 +33,7 @@
 # ============================================================================
 set -u
 
-VERSION="1.3.1"
+VERSION="1.3.2"
 NAME="tcp-fingerprint"
 RAW_URL="https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh"
 MENU_MODE=0   # 1 когда действие вызвано из интерактивного меню
@@ -613,7 +613,17 @@ cmd_uninstall() {
     remove_nft_files
     rm -rf "$STATE_DIR"
     log "готово: sysctl-файл, nft-таблица, unit и state удалены, оригиналы восстановлены"
-    log "сам скрипт ($(command -v $NAME 2>/dev/null || echo '/usr/local/sbin/tcp-fingerprint')) удалите вручную при желании"
+
+    # удалить и сам скрипт («UNINSTALL — удалить всё»): установленную копию — всегда;
+    # на Linux rm запущенного скрипта безопасен (bash продолжает из открытого дескриптора)
+    local self="${BASH_SOURCE[0]}" installed="/usr/local/sbin/tcp-fingerprint"
+    if [ -f "$installed" ]; then
+        rm -f "$installed"
+        log "удалён $installed"
+    fi
+    if [ -n "$self" ] && [ -f "$self" ] && [ "$self" != "$installed" ]; then
+        log "локальная копия $self оставлена (это не установленная версия)"
+    fi
 }
 
 cmd_install() {
@@ -668,7 +678,8 @@ Debian 12/13, работает из pipа или после установки �
         Захватить живой SYN и сверить TTL/окно/wscale/timestamps/ECN/SACK/MSS.
   status            Текущее состояние, значения ядра, оригиналы.
   install           Скопировать скрипт в /usr/local/sbin (появится команда tcp-fingerprint).
-  uninstall [-y]    Вернуть оригинальные настройки и удалить все файлы скрипта.
+  uninstall [-y]    Вернуть оригинальные настройки и удалить ВСЁ, включая установленную
+                    копию /usr/local/sbin/tcp-fingerprint.
   help              Эта справка.
 
 Зависимости: ядро-утилиты (sysctl/ip/awk/grep) есть в любой Debian; nft нужен только
