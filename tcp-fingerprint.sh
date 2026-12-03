@@ -917,6 +917,13 @@ menu() {
         [ -f "$EXITIP_FILE" ] && eip="$(cat "$EXITIP_FILE")"
         stealth_txt="ВКЛ"
         [ -f "$STEALTH_FILE" ] && [ "$(cat "$STEALTH_FILE")" = "0" ] && stealth_txt="ВЫКЛ"
+        # предпочтение ВКЛ, но в nft-цепочки нет (отказ по слушателям) — показать как есть
+        if [ "$stealth_txt" = "ВКЛ" ] && [ -f "$PRESET_FILE" ] && [ -f "$NFT_FILE" ] \
+           && ! grep -q 'echo-request' "$NFT_FILE" 2>/dev/null; then
+            case "$(cat "$PRESET_FILE")" in
+                windows|android|iphone) stealth_txt="ВКЛ (не активен: сервисы на exit-ip)" ;;
+            esac
+        fi
         echo ""
         echo -e "${C_G}╔══════════════════════════════════════════════════════════╗${C_0}"
         echo -e "${C_G}║${C_C} tcp-fingerprint v$VERSION${C_0}  пресет: ${C_Y}$preset${C_0}"
