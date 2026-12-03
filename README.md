@@ -169,12 +169,6 @@ tcp-fingerprint uninstall -y     # вернуть всё и удалить фа�
 Debian 12 (bookworm, ядро 6.1) и Debian 13 (trixie, ядро 6.12). systemd + nftables обязательны.
 Требуется root. Тестировано на реальном сервере с Docker/nginx/nftables.
 
-## Примечание для контрибьюторов
+## Спонсор
 
-`raw.githubusercontent.com` кэширует контент на несколько минут: сразу после пуша
-wget-однострочники могут скачивать предыдущую версию. Свежий файл всегда доступен через API:
-
-```bash
-curl -s --max-time 30 -H "Accept: application/vnd.github.raw" \
-  https://api.github.com/repos/GoGodz-VS/tcp-fingerprint/contents/tcp-fingerprint.sh -o tcp-fingerprint.sh
-```
+Развитие сервиса поддерживается проектом **DarkyVS**.
