@@ -8,15 +8,21 @@
 # Управляемые параметры (проверено на ядре 6.1 и 6.12):
 #   net.ipv4.ip_default_ttl      — TTL (Windows 128, Linux-семейство 64)
 #   net.ipv4.tcp_timestamps      — TCP timestamps (Windows не шлёт)
-#   net.ipv4.tcp_rmem[1]         — рекламируемое окно в SYN (калибруется)
+#   net.ipv4.tcp_ecn             — ECN в SYN: 2 (не просить, как Windows/Android/iOS)
+#   net.ipv4.tcp_sack            — SACK-permitted в SYN (все три ОС шлют)
+#   net.ipv4.tcp_rmem[1]         — рекламируемое окно в SYN (калибруется по факту)
 #   max(tcp_rmem[2], rmem_max)   — window scale: ilog2(space)-15
 #                                  ws=8 -> 8MB, ws=9 -> 16MB, ws=4 -> 512KB
+#   MSS                          — из MTU (1500 -> 1460); при --mss-strict
+#                                  форсируется nft-правилом для exit IP
 #
 # Не трогает: sshd, firewall-таблицы других сервисов (sniwatch, nodeguard),
-# fail2ban, docker. Все изменения обратимы: `uninstall` возвращает оригиналы.
+# fail2ban, docker, tcp_wmem. Все изменения обратимы: `uninstall` возвращает оригиналы.
+#
+# Запуск без аргументов в интерактивном терминале показывает меню.
 #
 # Использование:
-#   tcp-fingerprint.sh apply <windows|android|iphone|off> [--exit-ip IP] [-y]
+#   tcp-fingerprint.sh apply <windows|android|iphone|off> [--exit-ip IP] [--mss-strict] [-y]
 #   tcp-fingerprint.sh status
 #   tcp-fingerprint.sh verify [--ip X.X.X.X]
 #   tcp-fingerprint.sh uninstall [-y]
@@ -26,7 +32,7 @@
 # ============================================================================
 set -u
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 NAME="tcp-fingerprint"
 
 # --- управляемые файлы ------------------------------------------------------
@@ -38,6 +44,7 @@ STATE_DIR="/var/lib/tcp-fingerprint"
 ORIG_FILE="$STATE_DIR/orig.conf"          # оригинальные значения до первого apply
 PRESET_FILE="$STATE_DIR/preset"           # имя текущего пресета
 EXITIP_FILE="$STATE_DIR/exit_ip"          # выходящий IP (если задан)
+MSSSTRICT_FILE="$STATE_DIR/mss_strict"    # 1 = форсировать MSS 1460 через nft
 FOREIGN_DIR="$STATE_DIR/foreign"          # бэкапы чужих sysctl-файлов (для off/uninstall)
 
 # --- пресеты: preset|ttl|timestamps|window|wscale|strict ---------------------
@@ -55,6 +62,13 @@ iphone|64|1|65535|4|1
 off|-|-|-|-|-
 "
 
+# --- цвета (только если stdout — терминал) ----------------------------------
+if [ -t 1 ]; then
+    C_G="\033[1;32m"; C_R="\033[1;31m"; C_Y="\033[1;33m"; C_C="\033[1;36m"; C_D="\033[2m"; C_0="\033[0m"
+else
+    C_G=""; C_R=""; C_Y=""; C_C=""; C_D=""; C_0=""
+fi
+
 # ============================ утилиты =======================================
 log()  { printf '[%s] %s\n' "$NAME" "$*"; }
 warn() { printf '[%s] ВНИМАНИЕ: %s\n' "$NAME" "$*" >&2; }
@@ -64,7 +78,7 @@ need_root() {
     [ "$(id -u)" = "0" ] || die "запустите от root (sudo)"
 }
 
-get_preset_field() { # $1=preset $2=номер поля (1..5)
+get_preset_field() { # $1=preset $2=номер поля (1..6)
     echo "$PRESET_TABLE" | awk -F'|' -v p="$1" -v f="$2" '$1==p {print $f}'
 }
 
@@ -80,6 +94,17 @@ apply_sysctl() { # применить файл и убедиться, что п�
 
 flush_tcp_metrics() {
     ip tcp_metrics flush all >/dev/null 2>&1 || true
+}
+
+# MTU интерфейса, через который уходит трафик к внешним хостам.
+# ВАЖНО: probe только на внешний адрес — route get на локальный IP вернёт dev lo!
+detect_mtu() {
+    local dev
+    dev=$(ip route get 1.1.1.1 2>/dev/null | grep -oE 'dev [^ ]+' | head -1 | cut -d' ' -f2)
+    if [ -z "$dev" ] || [ "$dev" = "lo" ]; then
+        dev=$(ip -4 route show default 2>/dev/null | grep -oE 'dev [^ ]+' | head -1 | cut -d' ' -f2)
+    fi
+    [ -n "$dev" ] && cat "/sys/class/net/$dev/mtu" 2>/dev/null
 }
 
 # ============================ зависимости ===================================
@@ -101,7 +126,7 @@ ensure_tcpdump() { # $1 = авто-установка без вопросов (1
 }
 
 # ==================== замер SYN (для калибровки/verify) ======================
-# measure_syn_full <src-ip|""> <dst-ip> -> "ttl|win|mss|wscale|ts"
+# measure_syn_full <src-ip|""> <dst-ip> -> "ttl|win|mss|wscale|ts|ece"
 measure_syn_full() {
     local src="$1" dst="$2" f out line1 line2
     f=$(mktemp /tmp/tcpf-syn.XXXXXX)
@@ -120,13 +145,15 @@ measure_syn_full() {
     [ -z "$out" ] && return 1
     line1=$(echo "$out" | sed -n '1p')
     line2=$(echo "$out" | sed -n '2p')
-    local ttl win mss ws ts
+    local ttl win mss ws ts flags ece
     ttl=$(echo "$line1"   | grep -oE 'ttl [0-9]+' | grep -oE '[0-9]+')
     win=$(echo "$line2"   | grep -oE 'win [0-9]+' | grep -oE '[0-9]+')
     mss=$(echo "$line2"   | grep -oE 'mss [0-9]+' | grep -oE '[0-9]+')
     ws=$(echo "$line2"    | grep -oE 'wscale [0-9]+' | grep -oE '[0-9]+')
     ts=0; echo "$line2" | grep -qiE 'ts val' && ts=1
-    echo "${ttl:-?}|${win:-?}|${mss:-?}|${ws:-?}|$ts"
+    flags=$(echo "$line1" | grep -oE 'Flags \[[^]]*\]' | grep -oE '\[[^]]*\]')
+    ece=0; echo "$flags" | grep -qE 'E|W' && ece=1   # ECE/CWR в SYN = просим ECN
+    echo "${ttl:-?}|${win:-?}|${mss:-?}|${ws:-?}|$ts|$ece"
 }
 
 # ==================== калибровка окна ========================================
@@ -134,7 +161,7 @@ measure_syn_full() {
 # Коэффициент окна от буфера (~0.485 на ядрах 6.x) выясняется на месте.
 calibrate_window() { # $1=target_window $2=rmem2 $3=src-ip|"" $4=dst
     local target="$1" rmem2="$2" src="$3" dst="${4:-1.1.1.1}"
-    local rmem1 meas k i
+    local rmem1 meas i
     rmem1=$(( target * 2 ))
     [ "$rmem1" -gt "$rmem2" ] && rmem1=$rmem2
     for i in 1 2 3 4; do
@@ -161,6 +188,8 @@ save_orig() { # один раз: что было на сервере ДО нас
             echo "# оригинальные значения $(date '+%F %T') (до первого apply)"
             echo "net.ipv4.ip_default_ttl = $(sysctl_get net.ipv4.ip_default_ttl)"
             echo "net.ipv4.tcp_timestamps = $(sysctl_get net.ipv4.tcp_timestamps)"
+            echo "net.ipv4.tcp_ecn = $(sysctl_get net.ipv4.tcp_ecn)"
+            echo "net.ipv4.tcp_sack = $(sysctl_get net.ipv4.tcp_sack)"
             echo "net.ipv4.tcp_rmem = $(sysctl_get net.ipv4.tcp_rmem | tr '\t' ' ')"
             echo "net.ipv4.tcp_wmem = $(sysctl_get net.ipv4.tcp_wmem | tr '\t' ' ')"
             echo "net.core.rmem_max = $(sysctl_get net.core.rmem_max)"
@@ -207,10 +236,10 @@ neutralize_foreign_sysctls() {
     for f in /etc/sysctl.d/*.conf /etc/sysctl.conf; do
         [ -f "$f" ] || continue
         [ "$f" = "$SYSCTL_FILE" ] && continue
-        grep -Eq "^[[:space:]]*(net\.ipv4\.(ip_default_ttl|tcp_timestamps|tcp_rmem)|net\.core\.rmem_max)[[:space:]]*=" "$f" || continue
+        grep -Eq "^[[:space:]]*(net\.ipv4\.(ip_default_ttl|tcp_timestamps|tcp_rmem|tcp_ecn|tcp_sack)|net\.core\.rmem_max)[[:space:]]*=" "$f" || continue
         bak="$FOREIGN_DIR/$(echo "$f" | tr '/' '_')"
         [ -f "$bak" ] || cp "$f" "$bak"
-        if sed -Ei "s@^([[:space:]]*)((net\.ipv4\.(ip_default_ttl|tcp_timestamps|tcp_rmem))|(net\.core\.rmem_max))[[:space:]]*=.*\$@\1# tcp-fingerprint: отключено (бэкап $bak): \2@" "$f"; then
+        if sed -Ei "s@^([[:space:]]*)((net\.ipv4\.(ip_default_ttl|tcp_timestamps|tcp_rmem|tcp_ecn|tcp_sack))|(net\.core\.rmem_max))[[:space:]]*=.*\$@\1# tcp-fingerprint: отключено (бэкап $bak): \2@" "$f"; then
             log "нейтрализованы конфликтующие ключи в $f (бэкап: $bak)"
         else
             warn "не удалось нейтрализовать ключи в $f — наш файл 99-zz-* всё равно грузится последним"
@@ -232,19 +261,31 @@ restore_foreign_sysctls() {
     rm -rf "$FOREIGN_DIR"
 }
 
-# ==================== nft-страховка TTL =====================================
-write_nft_files() { # $1 = exit ip, $2 = ttl (число)
-    local ip="$1" ttl="$2"
+# ==================== nft-страховка TTL/MSS ==================================
+# Семейство "ip" (не inet): установка TCP-опций (maxseg) в inet-таблице
+# не поддерживается ядром (регистрация на v4+v6), в ip-таблице работает.
+# Ключевое слово "size" обязательно: "tcp option maxseg size set N".
+write_nft_files() { # $1 = exit ip, $2 = ttl (число), $3 = mss_strict (0/1)
+    local ip="$1" ttl="$2" strict="${3:-0}"
+    local mss_rule=""
+    if [ "$strict" = "1" ]; then
+        mss_rule='        tcp flags & (syn | rst) == syn tcp option maxseg size set 1460'
+    fi
     cat > "$NFT_FILE" <<EOF
-# tcp-fingerprint: страховка TTL=$ttl для трафика с выходящего IP $ip
+# tcp-fingerprint: страховка TTL=$ttl${strict:+ + MSS 1460} для трафика с выходящего IP $ip
 # Загрузка: systemctl restart tcp-fingerprint-nft (unit сам удаляет таблицу перед применением)
-table inet tcp_fingerprint {
+table ip tcp_fingerprint {
     chain out {
         type filter hook postrouting priority mangle; policy accept;
         ip saddr $ip ip ttl set $ttl
+$mss_rule
     }
 }
 EOF
+    # если mss_rule пустая — убрать пустую строку, чтобы файл оставался валидным
+    if [ "$strict" != "1" ]; then
+        sed -i '/^$/d' "$NFT_FILE"
+    fi
     cat > "$UNIT_FILE" <<EOF
 [Unit]
 Description=tcp-fingerprint: TTL insurance nft table
@@ -253,7 +294,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c '/usr/sbin/nft delete table inet tcp_fingerprint 2>/dev/null; /usr/sbin/nft -f $NFT_FILE'
+ExecStart=/bin/sh -c '/usr/sbin/nft delete table ip tcp_fingerprint 2>/dev/null; /usr/sbin/nft -f $NFT_FILE'
 RemainAfterExit=yes
 
 [Install]
@@ -264,6 +305,7 @@ EOF
 }
 
 remove_nft_files() {
+    nft delete table ip tcp_fingerprint 2>/dev/null || true
     nft delete table inet tcp_fingerprint 2>/dev/null || true
     if [ -f "$UNIT_FILE" ]; then
         systemctl disable --now tcp-fingerprint-nft.service >/dev/null 2>&1 || true
@@ -290,6 +332,8 @@ write_sysctl_file() { # $1=preset $2=rmem1 $3=rmem2 $4=rmem_max $5=ttl $6=ts
 # это изменит window scale и сломает отпечаток.
 net.ipv4.ip_default_ttl = $ttl
 net.ipv4.tcp_timestamps = $ts
+net.ipv4.tcp_ecn = 2
+net.ipv4.tcp_sack = 1
 net.ipv4.tcp_rmem = $rmem
 net.core.rmem_max = $rmax
 EOF
@@ -298,12 +342,13 @@ EOF
 
 # ==================== команды ===============================================
 cmd_apply() {
-    local preset="${1:-}" exit_ip="" assume=0
+    local preset="${1:-}" exit_ip="" assume=0 mss_strict=0
     shift || true
     while [ $# -gt 0 ]; do
         case "$1" in
-            --exit-ip) exit_ip="$2"; shift 2 ;;
-            -y|--yes)  assume=1; shift ;;
+            --exit-ip)   exit_ip="$2"; shift 2 ;;
+            --mss-strict) mss_strict=1; shift ;;
+            -y|--yes)    assume=1; shift ;;
             *) die "неизвестный аргумент: $1" ;;
         esac
     done
@@ -330,8 +375,20 @@ cmd_apply() {
         remove_nft_files
         echo "off" > "$PRESET_FILE"
         [ -n "$exit_ip" ] && echo "$exit_ip" > "$EXITIP_FILE"
+        rm -f "$MSSSTRICT_FILE"
         log "готово: отпечаток отключён, настройки из $ORIG_FILE восстановлены"
         return 0
+    fi
+
+    # MTU: пресеты рассчитаны на MSS 1460 (MTU 1500)
+    local mtu; mtu=$(detect_mtu "${exit_ip:-$(cat "$EXITIP_FILE" 2>/dev/null)}")
+    if [ -n "$mtu" ] && [ "$mtu" != "1500" ]; then
+        if [ "$mss_strict" = "1" ] && [ -n "${exit_ip}${EXITIP_FILE:+$(cat "$EXITIP_FILE" 2>/dev/null)}" ]; then
+            warn "MTU $mtu (нужно 1500): включён --mss-strict, SYN будет рекламировать MSS 1460 принудительно"
+        else
+            warn "MTU $mtu вместо 1500 — SYN рекламирует MSS $((mtu-40)), отпечаток неполный."
+            warn "добавьте --exit-ip IP --mss-strict, чтобы форсировать MSS 1460 через nft"
+        fi
     fi
 
     # wscale -> размер пространства: 2^(ws+15) (формула ilog2(space)-15, ядро 6.x)
@@ -340,6 +397,7 @@ cmd_apply() {
     # чужие sysctl-файлы не должны перебивать наш при загрузке
     neutralize_foreign_sysctls
     echo "$preset" > "$PRESET_FILE"
+    [ "$mss_strict" = "1" ] && echo 1 > "$MSSSTRICT_FILE" || rm -f "$MSSSTRICT_FILE"
 
     # заготовка sysctl-файла с предварительными значениями
     write_sysctl_file "$preset" $(( p_win * 2 > space ? space : p_win * 2 )) "$space" "$space" "$p_ttl" "$p_ts"
@@ -360,14 +418,20 @@ cmd_apply() {
     write_sysctl_file "$preset" "$rmem1" "$rmem2" "$rmem2" "$p_ttl" "$p_ts"
     apply_sysctl
 
-    # TTL-страховка через nft (по выходящему IP)
+    # сверка: ключи реально применились (в LXC/OpenVZ запись может резаться)
+    local rb_ttl rb_ecn
+    rb_ttl=$(sysctl_get net.ipv4.ip_default_ttl); rb_ecn=$(sysctl_get net.ipv4.tcp_ecn)
+    [ "$rb_ttl" = "$p_ttl" ] || warn "TTL не применился (получено '$rb_ttl' вместо '$p_ttl') — LXC/OpenVZ read-only?"
+    [ "$rb_ecn" = "2" ] || warn "tcp_ecn не применился (получено '$rb_ecn' вместо '2') — LXC/OpenVZ read-only?"
+
+    # TTL/MSS-страховка через nft (по выходящему IP)
     if [ -n "$exit_ip" ]; then
         echo "$exit_ip" > "$EXITIP_FILE"
-        write_nft_files "$exit_ip" "$p_ttl"
-        log "nft-страховка TTL установлена для $exit_ip (unit: tcp-fingerprint-nft)"
+        write_nft_files "$exit_ip" "$p_ttl" "$mss_strict"
+        log "nft-страховка установлена для $exit_ip (unit: tcp-fingerprint-nft)"
     elif [ -f "$EXITIP_FILE" ]; then
-        write_nft_files "$(cat "$EXITIP_FILE")" "$p_ttl"
-        log "nft-страховка TTL обновлена для $(cat "$EXITIP_FILE")"
+        write_nft_files "$(cat "$EXITIP_FILE")" "$p_ttl" "$([ -f "$MSSSTRICT_FILE" ] && echo 1 || echo 0)"
+        log "nft-страховка обновлена для $(cat "$EXITIP_FILE")"
     fi
 
     log "пресет '$preset' применён и сохранён ($SYSCTL_FILE)"
@@ -375,7 +439,7 @@ cmd_apply() {
 }
 
 cmd_status() {
-    echo "=== tcp-fingerprint v$VERSION ==="
+    echo -e "${C_C}=== tcp-fingerprint v$VERSION ===${C_0}"
     if [ -f "$PRESET_FILE" ]; then
         echo "пресет: $(cat "$PRESET_FILE")"
     else
@@ -383,12 +447,16 @@ cmd_status() {
     fi
     echo "файл:   ${SYSCTL_FILE} $([ -f "$SYSCTL_FILE" ] && echo '[есть]' || echo '[нет]')"
     [ -f "$EXITIP_FILE" ] && echo "exit-ip: $(cat "$EXITIP_FILE")"
-    [ -f "$UNIT_FILE" ] && echo "nft-unit: установлен ($(systemctl is-active tcp-fingerprint-nft.service 2>/dev/null))"
+    [ -f "$MSSSTRICT_FILE" ] && echo "mss-strict: вкл (MSS 1460 форсируется nft)"
+    [ -f "$UNIT_FILE" ] && echo "nft-unit: $(systemctl is-active tcp-fingerprint-nft.service 2>/dev/null)"
     echo "--- текущие значения ядра ---"
     echo "net.ipv4.ip_default_ttl = $(sysctl_get net.ipv4.ip_default_ttl)"
     echo "net.ipv4.tcp_timestamps = $(sysctl_get net.ipv4.tcp_timestamps)"
+    echo "net.ipv4.tcp_ecn        = $(sysctl_get net.ipv4.tcp_ecn)"
+    echo "net.ipv4.tcp_sack       = $(sysctl_get net.ipv4.tcp_sack)"
     echo "net.ipv4.tcp_rmem       = $(sysctl_get net.ipv4.tcp_rmem | tr '\t' ' ')"
     echo "net.core.rmem_max       = $(sysctl_get net.core.rmem_max)"
+    echo "MTU (default route)     = $(detect_mtu)"
     if [ -f "$ORIG_FILE" ]; then
         echo "--- оригиналы (для off) ---"
         grep -v '^#' "$ORIG_FILE" | grep -v '^$'
@@ -410,11 +478,11 @@ cmd_verify() {
     [ "$preset" = "none" ] && die "пресет не применён (сначала apply)"
     [ -z "$ip" ] && [ -f "$EXITIP_FILE" ] && ip="$(cat "$EXITIP_FILE")"
 
-    local meas ttl win mss ws ts
+    local meas ttl win mss ws ts ece
     meas=$(measure_syn_full "$ip" "$dst") || die "SYN не пойман — проверьте связность с $dst"
-    IFS='|' read -r ttl win mss ws ts <<< "$meas"
+    IFS='|' read -r ttl win mss ws ts ece <<< "$meas"
 
-    local e_ttl e_ts e_win e_ws
+    local e_ttl e_ts e_win e_ws e_mss sack
     if [ "$preset" = "off" ]; then
         e_ttl=$(trim_noncomments "$ORIG_FILE" | awk '/ip_default_ttl/{print $3}')
         e_ts=$(trim_noncomments "$ORIG_FILE" | awk '/tcp_timestamps/{print $3}')
@@ -425,21 +493,40 @@ cmd_verify() {
         e_win=$(get_preset_field "$preset" 4)
         e_ws=$(get_preset_field "$preset" 5)
     fi
-    echo "=== verify (пресет: $preset, src: ${ip:-default}) ==="
-    printf "%-10s факт %-8s ожид %-8s %s\n" "TTL" "$ttl" "${e_ttl:-*}" "$([ "$ttl" = "$e_ttl" ] && echo PASS || echo FAIL)"
-    if [ -n "$e_win" ]; then
-        printf "%-10s факт %-8s ожид %-8s %s\n" "окно" "$win" "$e_win" "$([ "$win" = "$e_win" ] && echo PASS || echo FAIL)"
-        printf "%-10s факт %-8s ожид %-8s %s\n" "wscale" "$ws" "$e_ws" "$([ "$ws" = "$e_ws" ] && echo PASS || echo FAIL)"
+    ece_exp=0   # все пресеты: не просим ECN в SYN (как Windows/Android/iOS)
+    sack=$(sysctl_get net.ipv4.tcp_sack)
+    # ожидаемый MSS: 1460 при mss-strict или MTU 1500, иначе MTU-40
+    if [ -f "$MSSSTRICT_FILE" ]; then
+        e_mss=1460
+    else
+        local mtu; mtu=$(detect_mtu "$ip")
+        [ -n "$mtu" ] && [ "$mtu" != "1500" ] && e_mss=$((mtu-40)) || e_mss=1460
     fi
-    printf "%-10s факт %-8s ожид %-8s %s\n" "timestamps" "$ts" "${e_ts:-*}" "$([ "$ts" = "$e_ts" ] && echo PASS || echo FAIL)"
-    printf "%-10s факт %-8s\n" "mss" "$mss"
-    # JA4T-строка (как её видят детекторы): окно_опции_mss_wscale
-    echo "совет: для живой проверки откройте https://browserleaks.com/ip (TCP/IP Fingerprint, JA4T)"
-    # код возврата: 0 если TTL/ts/wscale сошлись
+
+    echo -e "${C_C}=== verify (пресет: $preset, src: ${ip:-default}, MTU: $(detect_mtu "$ip")) ===${C_0}"
+    local function_row; function_row() { # $1=имя $2=факт $3=ожид $4=ok?
+        if [ "$4" = "1" ]; then
+            printf "%-12s факт %-10s ожид %-10s ${C_G}PASS${C_0}\n" "$1" "$2" "$3"
+        else
+            printf "%-12s факт %-10s ожид %-10s ${C_R}FAIL${C_0}\n" "$1" "$2" "$3"
+        fi
+    }
+    function_row "TTL" "$ttl" "${e_ttl:-*}" "$([ "$ttl" = "${e_ttl:-}" ] && echo 1 || echo 0)"
+    [ -n "$e_win" ] && function_row "окно" "$win" "$e_win" "$([ "$win" = "$e_win" ] && echo 1 || echo 0)"
+    [ -n "$e_ws" ] && function_row "wscale" "$ws" "$e_ws" "$([ "$ws" = "$e_ws" ] && echo 1 || echo 0)"
+    function_row "timestamps" "$ts" "${e_ts:-*}" "$([ "$ts" = "${e_ts:-}" ] && echo 1 || echo 0)"
+    function_row "ECN(ECE)" "$ece" "$ece_exp" "$([ "$ece" = "$ece_exp" ] && echo 1 || echo 0)"
+    function_row "sack" "$sack" "1" "$([ "$sack" = "1" ] && echo 1 || echo 0)"
+    function_row "mss" "$mss" "$e_mss" "$([ "$mss" = "$e_mss" ] && echo 1 || echo 0)"
+    echo -e "${C_D}живая проверка JA4T: https://browserleaks.com/ip (TCP/IP Fingerprint)${C_0}"
+    # код возврата: 0 если всё сошлось
     local rc=0
-    [ "$ttl" = "$e_ttl" ] || rc=1
-    [ "$ts" = "$e_ts" ] || rc=1
-    if [ -n "$e_ws" ] && [ "$ws" != "$e_ws" ]; then rc=1; fi
+    [ "$ttl" = "${e_ttl:-}" ] || rc=1
+    [ "$ts" = "${e_ts:-}" ] || rc=1
+    [ -n "$e_ws" ] && [ "$ws" != "$e_ws" ] && rc=1
+    [ "$ece" = "0" ] || rc=1
+    [ "$sack" = "1" ] || rc=1
+    [ "$mss" = "$e_mss" ] || rc=1
     exit $rc
 }
 
@@ -470,13 +557,16 @@ cmd_help() {
     cat <<EOF
 tcp-fingerprint v$VERSION — TCP/IP-отпечаток сервера под выбранную ОС
 Debian 12/13, работает из pipа или после установки в /usr/local/sbin.
+Запуск без аргументов в терминале показывает интерактивное меню.
 
 Команды:
-  apply <windows|android|iphone|off> [--exit-ip IP] [-y]
+  apply <windows|android|iphone|off> [--exit-ip IP] [--mss-strict] [-y]
         Применить пресет. --exit-ip — выходящий IP ноды: включает nft-страховку
         TTL именно для него и калибровку окна с этого источника.
+        --mss-strict — форсировать MSS 1460 через nft (нужен --exit-ip),
+        полезно при MTU интерфейса != 1500.
   verify [--ip X.X.X.X] [--dst HOST]
-        Захватить живой SYN и сверить TTL/окно/wscale/timestamps с пресетом.
+        Захватить живой SYN и сверить TTL/окно/wscale/timestamps/ECN/SACK/MSS.
   status            Текущее состояние, значения ядра, оригиналы.
   uninstall [-y]    Вернуть оригинальные настройки и удалить все файлы скрипта.
   help              Эта справка.
@@ -491,15 +581,89 @@ Debian 12/13, работает из pipа или после установки �
 Важно:
   * не поднимайте tcp_rmem[2]/net.core.rmem_max выше значений пресета —
     сломается window scale (tcp_wmem скрипт сознательно не трогает);
-  * wscale 4 (iphone) ограничивает окно 1MB -> скорость на дальних каналах;
-    если критична скорость, а не точность — используйте windows/android.
+  * wscale 4 (iphone) ограничивает окно 1MB -> скорость одного соединения
+    ~окно/RTT: при 100мс ≈ 84 Мбит/с; если скорость важнее — windows/android;
+  * в LXC/OpenVZ часть sysctl может быть read-only: скрипт проверяет,
+    что ключи реально применились, и предупреждает, если нет.
 EOF
+}
+
+# ==================== интерактивное меню ====================================
+menu() {
+    local ans preset
+    while true; do
+        preset="не установлен"
+        [ -f "$PRESET_FILE" ] && preset="$(cat "$PRESET_FILE")"
+        local ttl ts ecn sack rmem rmax mtu eip
+        ttl=$(sysctl_get net.ipv4.ip_default_ttl); ts=$(sysctl_get net.ipv4.tcp_timestamps)
+        ecn=$(sysctl_get net.ipv4.tcp_ecn); sack=$(sysctl_get net.ipv4.tcp_sack)
+        rmem=$(sysctl_get net.ipv4.tcp_rmem | tr '\t' ' '); rmax=$(sysctl_get net.core.rmem_max)
+        mtu=$(detect_mtu); eip="-"
+        [ -f "$EXITIP_FILE" ] && eip="$(cat "$EXITIP_FILE")"
+        echo ""
+        echo -e "${C_G}╔══════════════════════════════════════════════════════════╗${C_0}"
+        echo -e "${C_G}║${C_C} tcp-fingerprint v$VERSION${C_0}  пресет: ${C_Y}$preset${C_0}"
+        echo -e "${C_G}╚══════════════════════════════════════════════════════════╝${C_0}"
+        echo -e " ${C_D}TTL=$ttl | TS=$ts | ECN=$ecn | SACK=$sack | MTU=${mtu:-?}${C_0}"
+        echo -e " ${C_D}rmem=$rmax | exit-ip=$eip${C_0}"
+        echo ""
+        echo -e "  ${C_C}1${C_0}) Применить ${C_G}WINDOWS${C_0}  (TTL 128, без TS, окно 64240, ws 8)"
+        echo -e "  ${C_C}2${C_0}) Применить ${C_G}ANDROID${C_0}  (TTL 64, TS, окно 65535, ws 9)"
+        echo -e "  ${C_C}3${C_0}) Применить ${C_Y}IPHONE${C_0}   (TTL 64, TS, окно 65535, ws 4 — режет скорость)"
+        echo -e "  ${C_C}4${C_0}) ${C_Y}OFF${C_0} — отключить отпечаток (вернуть оригиналы)"
+        echo -e "  ${C_C}5${C_0}) Статус"
+        echo -e "  ${C_C}6${C_0}) Проверка (verify — захват живого SYN)"
+        echo -e "  ${C_C}7${C_0}) Задать выходящий IP (сейчас: $eip)"
+        echo -e "  ${C_C}8${C_0}) ${C_R}UNINSTALL${C_0} — удалить всё и вернуть оригиналы"
+        echo -e "  ${C_C}0${C_0}) Выход"
+        printf "Выбор: "
+        read -r ans
+        case "$ans" in
+            1|2|3)
+                local p; [ "$ans" = "1" ] && p=windows; [ "$ans" = "2" ] && p=android; [ "$ans" = "3" ] && p=iphone
+                local extra=""
+                [ "$eip" != "-" ] && extra="--exit-ip $eip"
+                ASSUME_YES=1 cmd_apply "$p" $extra
+                ;;
+            4) ASSUME_YES=1 cmd_apply off ;;
+            5) cmd_status ;;
+            6) ASSUME_YES=1 cmd_verify ;;
+            7)
+                printf "Выходящий IP (Enter — оставить): "
+                read -r newip
+                if [ -n "$newip" ]; then
+                    echo "$newip" > "$EXITIP_FILE"
+                    preset="$(cat "$PRESET_FILE" 2>/dev/null || echo none)"
+                    case "$preset" in
+                        windows|android|iphone)
+                            log "переприменяю пресет $preset с новым exit-ip..."
+                            ASSUME_YES=1 cmd_apply "$preset" --exit-ip "$newip"
+                            ;;
+                    esac
+                fi
+                ;;
+            8) cmd_uninstall ;;
+            0|q|Q) echo "Выход."; return 0 ;;
+            *) echo -e "${C_R}нет такого пункта${C_0}" ;;
+        esac
+        printf "%s" "Нажмите Enter..."
+        read -r
+    done
 }
 
 # ==================== main ===================================================
 main() {
-    local cmd="${1:-help}"
-    [ $# -gt 0 ] && shift
+    local cmd="${1:-}"
+    if [ -z "$cmd" ]; then
+        if [ -t 0 ] && [ -t 1 ]; then
+            need_root; ensure_tools
+            menu
+        else
+            cmd_help
+        fi
+        return
+    fi
+    shift
     case "$cmd" in
         apply)      cmd_apply "$@" ;;
         status)     cmd_status ;;
@@ -508,9 +672,9 @@ main() {
         uninstall)  cmd_uninstall "$@" ;;
         help|--help|-h) cmd_help ;;
         --version|-v) echo "$NAME v$VERSION" ;;
+        menu)       need_root; ensure_tools; menu ;;
         *) die "неизвестная команда '$cmd' (см. tcp-fingerprint.sh help)" ;;
     esac
 }
 
-# measure_syn (упрощённая, оставлена для совместимости) — удалена
 main "$@"

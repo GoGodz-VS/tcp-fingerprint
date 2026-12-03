@@ -11,7 +11,7 @@
 ## Быстрый старт (одна команда, без установки)
 
 ```bash
-# приватный репозиторий: подставьте свой fine-grained PAT (право Contents: Read)
+# приватный репозиторий: подставьте свой fine-grained PAT (право Contents: Read/Write)
 curl -fsSL -H "Authorization: Bearer <PAT>" \
   https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh \
   | bash -s -- apply windows --exit-ip 203.0.113.10 -y
@@ -21,8 +21,10 @@ curl -fsSL https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-
   | bash -s -- apply windows --exit-ip 203.0.113.10 -y
 ```
 
-`--exit-ip` — выходящий IP (если у сервера несколько адресов и VPN-трафик уходит с конкретного):
-включает nft-страховку TTL именно для этого адреса и калибровку окна с него как источника.
+`--exit-ip` — выходящий IP (если VPN-трафик уходит с конкретного адреса): включает nft-страховку
+TTL именно для него и калибровку окна с него как источника.
+
+Запуск **без аргументов в терминале** открывает интерактивное цветное меню (apply/status/verify/uninstall).
 
 ## Пресеты
 
@@ -36,19 +38,26 @@ curl -fsSL https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-
 Эталоны: живые замеры (browserleaks JA4T) + база сигнатур [p0f](https://github.com/p0f/p0f)
 и описание [JA4T (FoxIO)](https://foxio.io/blog/ja4t-tcp-fingerprinting).
 
-⚠️ `iphone` жертвует скоростью: wscale 4 требует `rmem_max=512KB` → потолок окна ~1MB.
-Если скорость важнее точности — берите `windows`/`android`.
+⚠️ `iphone` жертвует скоростью: wscale 4 требует `rmem_max=512KB` → потолок окна ~1MB →
+скорость **одного** соединения ≈ окно/RTT (при RTT 100мс ≈ 84 Мбит/с). Веб-сёрфинг (много
+параллельных соединений) почти не страдает, один поток на большой файл — да.
 
 ## Команды
 
 ```
-tcp-fingerprint apply <windows|android|iphone|off> [--exit-ip IP] [-y]
-tcp-fingerprint status                 # текущий пресет и значения ядра
-tcp-fingerprint verify [--ip IP]       # захват живого SYN, сверка с пресетом (PASS/FAIL)
-tcp-fingerprint uninstall [-y]         # вернуть всё как было и удалить файлы
+tcp-fingerprint                                   # интерактивное меню (только в TTY)
+tcp-fingerprint apply <windows|android|iphone|off> [--exit-ip IP] [--mss-strict] [-y]
+tcp-fingerprint status                            # текущий пресет и значения ядра
+tcp-fingerprint verify [--ip IP]                  # захват живого SYN, сверка (PASS/FAIL)
+tcp-fingerprint uninstall [-y]                    # вернуть всё как было и удалить файлы
 ```
 
-`verify` сам сбрасывает кэш `ip tcp_metrics` (иначе старый wscale кэшируется по хостам-получателям).
+`--mss-strict` — форсировать MSS 1460 через nft для exit IP (нужен `--exit-ip`). Нужен, когда
+MTU интерфейса ≠ 1500: без него SYN рекламирует MSS = MTU−40 и отпечаток неполный.
+При MTU ≠ 1500 без `--mss-strict` скрипт предупредит.
+
+`verify` сверяет 7 полей: TTL, окно, wscale, timestamps, ECN-флаги, SACK, MSS — и сам
+сбрасывает кэш `ip tcp_metrics` (иначе старый wscale кэшируется по хостам-получателям).
 
 ## Что именно делает скрипт
 
@@ -56,19 +65,33 @@ tcp-fingerprint uninstall [-y]         # вернуть всё как было �
 |---|---|---|
 | TTL | `net.ipv4.ip_default_ttl` | 6.1, 6.12 |
 | TCP timestamps | `net.ipv4.tcp_timestamps` | 6.1, 6.12 |
+| ECN в SYN | `net.ipv4.tcp_ecn = 2` (не просить ECN — как Windows/Android/iOS) | 6.12 |
+| SACK | `net.ipv4.tcp_sack = 1` (все пресетные ОС шлют SACK-permitted) | 6.12 |
 | Окно в SYN | `net.ipv4.tcp_rmem[1]`, **автокалибровка** по фактическому SYN | 6.12 |
 | Window Scale | `max(tcp_rmem[2], net.core.rmem_max)` → `ilog2(space)−15`: ws8→8MB, ws9→16MB, ws4→512KB | 6.12 |
-| MSS | не трогается — при MTU 1500 ядро и так шлёт 1460 | — |
+| MSS | из MTU (1500 → 1460); при `--mss-strict` — nft `tcp option maxseg size set 1460` | 6.12 |
+
+Не воспроизводится в принципе (вшито в ядро): порядок TCP-опций и EOL-выравнивание,
+паттерн IP ID, тайминги PSH/ACK.
 
 Управляемые файлы (все удаляются при `uninstall`):
 
 - `/etc/sysctl.d/99-zz-tcp-fingerprint.conf` — имя выбрано так, чтобы грузиться **последним**
-- `/etc/tcp-fingerprint.nft` + `tcp-fingerprint-nft.service` — страховка TTL на выходящем IP (только при `--exit-ip`)
+- `/etc/tcp-fingerprint.nft` + `tcp-fingerprint-nft.service` — страховка TTL/MSS на exit IP
+  (таблица семейства `ip`, не `inet`: установка TCP-опций в inet-таблице ядром не поддерживается)
 - `/var/lib/tcp-fingerprint/` — оригинальные значения, текущий пресет, бэкапы чужих конфигов
 
-Скрипт **не трогает**: sshd, fail2ban, docker, чужие nft-таблицы (sniwatch/nodeguard и т.п.).
+Скрипт **не трогает**: sshd, fail2ban, docker, `tcp_wmem`, чужие nft-таблицы (sniwatch/nodeguard).
 Конфликтующие ключи в чужих sysctl-файлах (например `99-tuning.conf` от установщика панели)
 комментируются с бэкапом и восстанавливаются при `off`/`uninstall`.
+
+## Ограничения сред виртуализации
+
+Все параметры меняются от root. В **KVM/dedicated** — без ограничений. В **LXC** `tcp_*` sysctls
+привязаны к network namespace контейнера и обычно меняются, если хостер не урезал права.
+В **OpenVZ** и непривилегированных контейнерах (Docker без `--privileged`) запись в sysctl
+запрещена — скрипт после применения **сверяет значения ядра с целевыми** и предупреждает, если
+ключи реально не применились.
 
 ## Проверка результата
 
