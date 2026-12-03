@@ -11,11 +11,12 @@
 ## Одна команда: интерактивное меню и установка в систему
 
 ```bash
-wget -qO /tmp/tcp-fingerprint.sh --timeout=15 --tries=2 https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh && bash /tmp/tcp-fingerprint.sh
+bash -c "$(wget -qO- --timeout=15 --tries=2 https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh)"
 ```
 
-Откроется цветное меню (apply / status / verify / uninstall). Установка в систему —
-пункт 9: после неё доступна команда `tcp-fingerprint` из любого места (и её же меню).
+Скрипт исполняется **из памяти** — в системе не остаётся даже временного файла, при этом
+stdin свободен и меню работает. Откроется цветное меню (apply / status / verify / uninstall).
+Установка в систему — пункт 9: после неё доступна команда `tcp-fingerprint` из любого места.
 
 ## Одна команда, без установки (сразу применить пресет)
 

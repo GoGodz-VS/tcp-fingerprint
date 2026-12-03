@@ -33,7 +33,7 @@
 # ============================================================================
 set -u
 
-VERSION="1.3.5"
+VERSION="1.3.6"
 NAME="tcp-fingerprint"
 RAW_URL="https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh"
 MENU_MODE=0   # 1 когда действие вызвано из интерактивного меню
@@ -621,7 +621,7 @@ cmd_uninstall() {
 
     # удалить и сам скрипт («UNINSTALL — удалить всё»): установленную копию — всегда;
     # на Linux rm запущенного скрипта безопасен (bash продолжает из открытого дескриптора)
-    local self="${BASH_SOURCE[0]}" installed="/usr/local/sbin/tcp-fingerprint"
+    local self="${BASH_SOURCE[0]:-}" installed="/usr/local/sbin/tcp-fingerprint"
     if [ -f "$installed" ]; then
         rm -f "$installed"
         log "удалён $installed"
@@ -634,7 +634,7 @@ cmd_uninstall() {
 cmd_install() {
     local dest="/usr/local/sbin/tcp-fingerprint"
     need_root
-    local self="${BASH_SOURCE[0]}"
+    local self="${BASH_SOURCE[0]:-}"
     # запущен из файла (не из pipа) и это точно наш скрипт — просто копируем
     if [ -n "$self" ] && [ "$self" != "$dest" ] && [ -f "$self" ] \
        && grep -q "tcp-fingerprint" "$self" 2>/dev/null; then
@@ -805,7 +805,7 @@ main() {
 
 # автоочистка: запущено из /tmp (меню-однострочник) — убрать файл за собой при выходе.
 # Чужие файлы и установленные копии не трогаются — только наш путь.
-case "${BASH_SOURCE[0]}" in
+case "${BASH_SOURCE[0]:-}" in
     /tmp/tcp-fingerprint.sh) trap 'rm -f /tmp/tcp-fingerprint.sh' EXIT ;;
 esac
 
