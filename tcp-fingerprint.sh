@@ -1510,7 +1510,9 @@ menu_bash() {
                 fi
                 run_menu_action "$sel"
                 printf "\n%s" "Нажмите Enter..."
-                read -r
+                # любое посимвольное чтение (не строчный read -r): смешение
+                # raw/canonical режимов tty при pty-вводе теряет символы
+                IFS= read -rsn1 -t 600 || true
                 ;;
             [1-9])
                 printf '\033[H\033[2J'
@@ -1524,13 +1526,13 @@ menu_bash() {
                 if [ "$idx" -eq 10 ]; then echo "Выход."; return 0; fi
                 run_menu_action "$idx"
                 printf "\n%s" "Нажмите Enter..."
-                read -r
+                IFS= read -rsn1 -t 600 || true
                 ;;
             u|U|у|У)
                 printf '\033[H\033[2J'
                 ( cmd_uninstall )
                 printf "\n%s" "Нажмите Enter..."
-                read -r ;;
+                IFS= read -rsn1 -t 600 || true ;;
             0|q|Q|й|Й)
                 echo ""; echo "Выход."; return 0 ;;
         esac
