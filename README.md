@@ -10,22 +10,17 @@
 
 ## Быстрый старт (одна команда, без установки)
 
-Основной downloader — `wget`: в Debian 12/13 он ставится по умолчанию (приоритет important),
-в отличие от curl. Репозиторий открытый:
+`wget` есть в любой Debian 12/13 из коробки (приоритет important):
 
 ```bash
 wget -qO- https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh \
   | bash -s -- apply windows --exit-ip 203.0.113.10 -y
-
-# то же через curl, если wget по какой-то причине нет:
-curl -fsSL https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh \
-  | bash -s -- apply windows --exit-ip 203.0.113.10 -y
 ```
 
-**Приватный репозиторий** — добавьте header с fine-grained PAT (Contents: Read):
+или через curl:
 
 ```bash
-wget -qO- --header="Authorization: Bearer <PAT>" https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh \
+curl -fsSL https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh \
   | bash -s -- apply windows --exit-ip 203.0.113.10 -y
 ```
 
