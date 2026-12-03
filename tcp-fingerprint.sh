@@ -45,7 +45,7 @@
 # ============================================================================
 set -u
 
-VERSION="1.7.1"
+VERSION="1.7.2"
 NAME="tcp-fingerprint"
 RAW_URL="https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh"
 MENU_MODE=0   # 1 когда действие вызвано из интерактивного меню
@@ -1300,12 +1300,17 @@ menu() {
     fi
 }
 
+# снять ANSI-управляющие последовательности из файла (newt в textbox рисует их
+# как мусор вида ^[[1;32m — цвета включаются на старте, когда stdout — TTY)
+strip_ansi() { sed -i -r "s/\x1B\[[0-9;?]*[A-Za-z]//g" "$1"; }
+
 # прогнать команду и показать её вывод в окне с прокруткой
 wt_box() { # $1 = заголовок окна, остальные = команда с аргументами
     local title="$1"; shift
     local f
     f=$(mktemp /tmp/tcpf-box.XXXXXX)
     ( "$@" ) > "$f" 2>&1 </dev/null
+    strip_ansi "$f"
     whiptail --title "$title" --scrolltext --textbox "$f" 26 84 >/dev/tty 2>&1 || true
     rm -f "$f"
 }
@@ -1362,23 +1367,26 @@ exit-ip $eip · stealth: $sshort"
             6) wt_box "Verify" cmd_verify ;;
             7) wt_box "Аудит портов" cmd_ports ;;
             8)
-                local newip preset
-                newip=$(whiptail --title "Выходящий IP" --inputbox \
+                local newip preset pref="${eip/не задан/}"
+                while true; do
+                    newip=$(whiptail --title "Выходящий IP" --inputbox \
 "IP, с которого уходит трафик: к нему привязаны nft-страховка TTL/MSS, счётчик IP ID и stealth.
-Пусто и OK — оставить как есть." 13 68 "${eip/не задан/}" 3>&1 1>&2 2>&3) || continue
-                [ -z "$newip" ] && continue
-                if ! ip_on_machine "$newip"; then
+Пусто и OK — оставить как есть." 13 68 "$pref" 3>&1 1>&2 2>&3) || break
+                    [ -z "$newip" ] && break
+                    if ip_on_machine "$newip"; then
+                        echo "$newip" > "$EXITIP_FILE"
+                        preset="$(cat "$PRESET_FILE" 2>/dev/null || echo none)"
+                        case "$preset" in
+                            windows|android|iphone)
+                                wt_box "Смена exit-ip" cmd_apply "$preset" --exit-ip "$newip" "$sflag" ;;
+                        esac
+                        break
+                    fi
                     whiptail --title "Ошибка" --msgbox \
 "$newip не принадлежит этому серверу.
 Проверьте адрес: ip -4 addr" 10 60
-                    continue
-                fi
-                echo "$newip" > "$EXITIP_FILE"
-                preset="$(cat "$PRESET_FILE" 2>/dev/null || echo none)"
-                case "$preset" in
-                    windows|android|iphone)
-                        wt_box "Смена exit-ip" cmd_apply "$preset" --exit-ip "$newip" "$sflag" ;;
-                esac
+                    pref="$newip"  # не терять введённое — поправить и повторить
+                done
                 ;;
             9)
                 local outf
@@ -1397,7 +1405,7 @@ exit-ip $eip · stealth: $sshort"
                 else
                     whiptail --title "Stealth" --msgbox "Stealth: $(stealth_display short)." 9 50
                 fi
-                [ -s "$outf" ] && whiptail --title "Stealth — вывод" --scrolltext --textbox "$outf" 22 82 >/dev/tty 2>&1
+                [ -s "$outf" ] && { strip_ansi "$outf"; whiptail --title "Stealth — вывод" --scrolltext --textbox "$outf" 22 82 >/dev/tty 2>&1; }
                 rm -f "$outf"
                 ;;
             10) wt_box "Установка" cmd_install ;;
