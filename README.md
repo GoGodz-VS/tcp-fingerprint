@@ -16,8 +16,9 @@ bash -c "$(wget -qO- --timeout=15 --tries=2 https://raw.githubusercontent.com/Go
 ```
 
 Скрипт исполняется **из памяти** — в системе не остаётся даже временного файла, при этом
-stdin свободен и меню работает. Откроется цветное меню (apply / status / verify / uninstall).
-Установка в систему — пункт 9: после неё доступна команда `tcp-fingerprint` из любого места.
+stdin свободен и меню работает. Откроется цветное меню (apply / verify / аудит портов /
+stealth / uninstall). Установка в систему — пункт 10: после неё доступна команда
+`tcp-fingerprint` из любого места.
 
 ## Одна команда, без установки (сразу применить пресет)
 
@@ -75,6 +76,7 @@ tcp-fingerprint                                   # интерактивное �
 tcp-fingerprint apply <windows|android|iphone|off> [--exit-ip IP] [--mss-strict] [--stealth|--no-stealth] [-y]
 tcp-fingerprint status                            # текущий пресет, значения ядра, stealth
 tcp-fingerprint verify [--ip IP]                  # захват живого SYN, сверка 10 полей (PASS/FAIL)
+tcp-fingerprint ports [--exit-ip IP]              # аудит слушающих портов + вердикт по exit-ip
 tcp-fingerprint install                           # установить в /usr/local/sbin
 tcp-fingerprint uninstall [-y]                    # вернуть всё как было и удалить файлы
 ```
@@ -87,7 +89,21 @@ MTU интерфейса ≠ 1500: без него SYN рекламирует MS
 молча дропаются, как это выглядит у Windows за роутером (тишина снаружи — у ~99% реальных
 Windows-машин: 90% сидят за NAT-роутерами, остальные — с Defender Firewall). Правило действует
 только на трафик **к exit IP**: исходящий трафик и сервисы на других адресах сервера не
-задеваются. На IP со слушающими сервисами stealth не включается (проверка `ss -tln` при apply).
+задеваются.
+
+Stealth — это «тёмный» выделенный выходной адрес. Условия активации (проверяются при apply,
+отказ не влияет на остальной пресет — в выводе будет конкретная причина):
+
+1. на сервере **2+ публичных IPv4** (один адрес должен оставаться «тёмным»; приватные/локальные
+   не считаются) — с одним IP stealth недоступен в принципе;
+2. exit IP указан **явно** (`--exit-ip` или сохранённый с прошлого apply);
+3. на exit IP **не слушает ни один сервис** — ни прямых привязок, ни wildcard (`0.0.0.0`/`*`
+   закрывает stealth для всех адресов сразу). Проверяются TCP **и** UDP.
+
+Stealth не прячет уже открытые порты — он делает тише закрытые. Поэтому сервисы стоит
+привязывать к основному IP, а не к выходному и не к `0.0.0.0`. Аудит: `tcp-fingerprint ports`
+покажет все слушающие TCP/UDP с процессами, предупредит о портах, «выдающих сервер»
+(SSH, HTTP/HTTPS, панели, БД), и вынесет вердикт по exit IP.
 Нюанс: при включённом stealth exit IP перестаёт отвечать на ping — учтите в диагностике.
 
 `verify` сверяет 10 полей: TTL, окно, wscale, timestamps, ECN-флаги, SACK, MSS, **порядок
@@ -139,7 +155,7 @@ TCPF_DST=example.com wget -qO- ... | bash -s -- apply windows -y
 | MSS | из MTU (1500 → 1460); при `--mss-strict` — nft `tcp option maxseg size set 1460` | 6.12 |
 | Порты (ephemeral) | `net.ipv4.ip_local_port_range`: Windows/iOS 49152-65535, Android = дефолт Linux 32768-60999 | 6.12 |
 | IP ID | для `windows` — nft-правило: глобальный счётчик +1/пакет на exit IP (у ядра Linux он per-destination, у Windows — общий на всё); Android/iOS и так per-flow — не трогается | 6.12 |
-| Stealth | nft input-цепочка на exit IP: молча дропать голый SYN / новый UDP / ping (по умолчанию ВКЛ, `--no-stealth` отключает) | 6.12 |
+| Stealth | nft input-цепочка на exit IP: молча дропать голый SYN / новый UDP / ping (по умолчанию ВКЛ, `--no-stealth` отключает). Требует 2+ публичных IP, явный exit-ip и отсутствие слушающих сервисов на нём | 6.12 |
 
 Не воспроизводится в принципе (вшито в ядро): порядок TCP-опций и EOL-выравнивание,
 паттерн IP ID, тайминги PSH/ACK.
@@ -183,7 +199,7 @@ tcp-fingerprint uninstall -y     # вернуть всё и удалить фа�
 ## Совместимость
 
 Debian 12 (bookworm, ядро 6.1) и Debian 13 (trixie, ядро 6.12). systemd + nftables обязательны.
-Требуется root. Тестировано на реальном сервере с Docker/nginx/nftables.
+Требуется root. Тестировано на реальном выделенном сервере (nftables).
 
 ## Спонсор
 

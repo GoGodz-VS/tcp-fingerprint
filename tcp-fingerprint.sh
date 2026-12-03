@@ -21,7 +21,10 @@
 #                                  Windows; Android/iOS и так per-flow — не трогаем
 #   stealth (nft, exit IP)       — молча дропать входящие SYN/новый UDP/ping на
 #                                  exit IP: так выглядит машина за роутером, а
-#                                  тишина снаружи — у ~99% реальных Windows
+#                                  тишина снаружи — у ~99% реальных Windows.
+#                                  Требования: 2+ публичных IPv4, явный exit-ip и
+#                                  полное отсутствие слушающих сервисов на нём
+#                                  (TCP и UDP, включая wildcard 0.0.0.0/*)
 #
 # Не трогает: sshd, fail2ban, docker, tcp_wmem, nft-таблицы других сервисов
 # (управляет только своей таблицей tcp_fingerprint). Все изменения обратимы:
@@ -34,6 +37,7 @@
 #                           [--mss-strict] [--stealth|--no-stealth] [-y]
 #   tcp-fingerprint.sh status
 #   tcp-fingerprint.sh verify [--ip X.X.X.X]
+#   tcp-fingerprint.sh ports [--exit-ip IP]   # аудит слушающих портов + вердикт
 #   tcp-fingerprint.sh uninstall [-y]
 #   tcp-fingerprint.sh help
 #
@@ -41,7 +45,7 @@
 # ============================================================================
 set -u
 
-VERSION="1.4.0"
+VERSION="1.5.0"
 NAME="tcp-fingerprint"
 RAW_URL="https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh"
 MENU_MODE=0   # 1 когда действие вызвано из интерактивного меню
@@ -144,13 +148,139 @@ detect_src() {
     ip route get 1.1.1.1 2>/dev/null | grep -oE 'src [0-9.]+' | awk '{print $2}' | head -1
 }
 
-# есть ли на адресе $1 слушающие сокеты: stealth на таком IP включать нельзя —
-# иначе вход к этим сервисам будет молча дропаться
+# =============== аудит слушающих портов и политика stealth ==================
+# Снапшот всех слушающих TCP/UDP сокетов (root-опция -p даёт процессы).
+# stdout: TSV-строки "proto<TAB>addr<TAB>port<TAB>proc"; addr — без порта
+# ("*", "0.0.0.0", "[::]", "48.103.138.23", "[::1]"...). IPv4-mapped адреса
+# ([::ffff:1.2.3.4]) нормализуются к обычному виду.
+listeners_raw() {
+    local p proto
+    for p in t u; do
+        proto=$([ "$p" = "t" ] && echo tcp || echo udp)
+        ss -H -${p}lnp 2>/dev/null | awk -v proto="$proto" '
+        {
+            addr = $4
+            port = addr; sub(/^.*:/, "", port)
+            sub(/:[0-9]+$/, "", addr)
+            if (addr ~ /^\[::ffff:/) { gsub(/::ffff:/, "", addr); gsub(/[\[\]]/, "", addr) }
+            proc = ""
+            i = index($0, "users:")
+            if (i > 0) {
+                s = substr($0, i)
+                sub(/^users:\(\("/, "", s)
+                sub(/".*/, "", s)
+                proc = s
+            }
+            print proto "\t" addr "\t" port "\t" proc
+        }'
+    done
+}
+
+# накрывает ли адрес привязки $1 IP $2: wildcard (*/0.0.0.0/[::]) или точное
+# совпадение (включая нормализованный IPv4-mapped вид)
+addr_covers_ip() { # $1 = addr  $2 = ip
+    local a="$1" ip="$2"
+    if [ "$a" = "*" ] || [ "$a" = "0.0.0.0" ] || [ "$a" = "[::]" ] \
+       || [ "$a" = "$ip" ] || [ "$a" = "[::ffff:$ip]" ]; then
+        return 0
+    fi
+    return 1
+}
+
+# есть ли на адресе $1 слушающие сокеты (TCP и UDP): stealth на таком IP
+# включать нельзя — иначе вход к этим сервисам будет молча дропаться
 has_listeners() { # $1 = ip
-    ss -H -tln 2>/dev/null | awk -v ip="$1" '{
-        addr = $4; sub(/:[0-9]+$/, "", addr)
-        if (addr == ip || addr == "*" || addr == "0.0.0.0" || addr == "[::]") found = 1
-    } END { if (found) exit 0; exit 1 }'
+    [ -n "$(list_listeners "$1" 1)" ]
+}
+
+# слушающие сокеты, накрывающие IP $1, в виде "addr:port/proto (proc)", через
+# ", ". $2 = максимум элементов (по умолчанию 6), лишнее — "...ещё N".
+# Пустой вывод = на IP не слушает ничего (он «тёмный»).
+list_listeners() { # $1 = ip [$2 = limit]
+    local ip="$1" lim="${2:-6}" out="" n=0 pr a pt proc disp
+    while IFS=$'\t' read -r pr a pt proc; do
+        addr_covers_ip "$a" "$ip" || continue
+        n=$((n + 1))
+        [ "$n" -gt "$lim" ] && continue
+        disp="$a:$pt/$pr"
+        [ -n "$proc" ] && disp="$disp ($proc)"
+        out="${out:+$out, }$disp"
+    done < <(listeners_raw | sort -t$'\t' -k3,3n)
+    [ "$n" -gt "$lim" ] && out="${out:+$out, }ещё $((n - lim))..."
+    printf '%s' "$out"
+}
+
+# публичные IPv4 сервера: scope global минус loopback/RFC1918/CGNAT/link-local
+# (docker-мосты с 172.17.x и т.п. сюда не попадают)
+public_ipv4_list() {
+    ip -4 -o addr show scope global 2>/dev/null | awk '{
+        split($4, a, "/"); split(a[1], o, ".")
+        if (o[1]==10 || o[1]==127) next
+        if (o[1]==172 && o[2]>=16 && o[2]<=31) next
+        if (o[1]==192 && o[2]==168) next
+        if (o[1]==169 && o[2]==254) next
+        if (o[1]==100 && o[2]>=64 && o[2]<=127) next
+        print a[1]
+    }' | sort -u
+}
+
+count_public_ipv4() { public_ipv4_list | grep -c .; }
+
+# принадлежит ли IP серверу (нужно для валидации --exit-ip)
+ip_on_machine() { # $1 = ip
+    public_ipv4_list | grep -qx "$1"
+}
+
+# ---- политика stealth (v1.5): пустой вывод = включать можно, иначе — причина.
+# Условия: (1) >=2 публичных IPv4 — один из адресов должен остаться «тёмным»;
+# (2) exit-ip указан явно (--exit-ip или сохранённый; проверяет вызывающий);
+# (3) на exit-ip не слушает ничего — ни прямых привязок, ни wildcard (TCP+UDP).
+stealth_block_reason() { # $1 = exit-ip
+    local ip="$1" n lst
+    if [ -z "$ip" ]; then
+        echo "exit-ip не указан (--exit-ip IP)"
+        return 0
+    fi
+    n=$(count_public_ipv4)
+    if [ "${n:-0}" -lt 2 ] 2>/dev/null; then
+        echo "на сервере один публичный IP — stealth требует выделенный выходной адрес (2+ IP)"
+        return 0
+    fi
+    lst=$(list_listeners "$ip" 6)
+    if [ -n "$lst" ]; then
+        echo "на $ip слушают: $lst"
+        return 0
+    fi
+    return 0
+}
+
+# ---- таблица портов, «выдающих сервер» (для cmd_ports). $1 = номер порта.
+known_port_desc() { # $1 = port
+    case "$1" in
+        21)     echo "FTP" ;;
+        22)     echo "SSH — первый признак сервера" ;;
+        23)     echo "Telnet — устаревший, небезопасен" ;;
+        25|465|587) echo "почта (SMTP/SMTPS/submission)" ;;
+        53)     echo "DNS" ;;
+        80)     echo "HTTP — web-сервер" ;;
+        111)    echo "rpcbind" ;;
+        123)    echo "NTP (серверный режим)" ;;
+        443)    echo "HTTPS — web-сервер" ;;
+        445)    echo "SMB" ;;
+        873)    echo "rsync" ;;
+        1080)   echo "SOCKS-прокси" ;;
+        1194)   echo "OpenVPN" ;;
+        1433)   echo "MS SQL" ;;
+        3000|5000|8000|8080|8081|8443|9000) echo "web-приложение/панель" ;;
+        3306)   echo "MySQL/MariaDB" ;;
+        3389)   echo "RDP" ;;
+        5432)   echo "PostgreSQL" ;;
+        6379)   echo "Redis" ;;
+        9200)   echo "Elasticsearch" ;;
+        11211)  echo "Memcached" ;;
+        27017)  echo "MongoDB" ;;
+        *)      echo "" ;;
+    esac
 }
 
 # быстрая проверка исходящей связи (для автоотката новых nft-правил)
@@ -498,6 +628,9 @@ cmd_apply() {
         windows|android|iphone|off) ;;
         *) die "пресет должен быть: windows | android | iphone | off (см. help)" ;;
     esac
+    if [ -n "$exit_ip" ] && ! ip_on_machine "$exit_ip"; then
+        die "exit-ip $exit_ip не принадлежит этому серверу (проверьте адрес: ip -4 addr)"
+    fi
     p_ttl=$(get_preset_field "$preset" 2); p_ts=$(get_preset_field "$preset" 3)
     p_win=$(get_preset_field "$preset" 4); p_ws=$(get_preset_field "$preset" 5)
     p_strict=$(get_preset_field "$preset" 6)
@@ -577,10 +710,12 @@ cmd_apply() {
     [ "$rb_ttl" = "$p_ttl" ] || warn "TTL не применился (получено '$rb_ttl' вместо '$p_ttl') — LXC/OpenVZ read-only?"
     [ "$rb_ecn" = "2" ] || warn "tcp_ecn не применился (получено '$rb_ecn' вместо '2') — LXC/OpenVZ read-only?"
 
-    # nft-страховка: TTL/MSS + IP ID (windows) + stealth — по выходящему IP
-    local nft_ip=""
-    [ -n "$exit_ip" ] && nft_ip="$exit_ip"
-    [ -z "$nft_ip" ] && [ -f "$EXITIP_FILE" ] && nft_ip="$(cat "$EXITIP_FILE")"
+    # nft-страховка: TTL/MSS + IP ID (windows) + stealth — по выходящему IP.
+    # Явный exit-ip (--exit-ip или сохранённый) vs автоопределение: stealth
+    # требует именно явного — пользователь должен осознанно назвать «тёмный» IP
+    local nft_ip="" ip_explicit=0
+    [ -n "$exit_ip" ] && { nft_ip="$exit_ip"; ip_explicit=1; }
+    [ -z "$nft_ip" ] && [ -f "$EXITIP_FILE" ] && { nft_ip="$(cat "$EXITIP_FILE")"; ip_explicit=1; }
     [ -z "$nft_ip" ] && nft_ip="$(detect_src)"
     local ipid_flag=0
     [ "$preset" = "windows" ] && ipid_flag=1
@@ -591,9 +726,20 @@ cmd_apply() {
         [ -n "$exit_ip" ] && echo "$exit_ip" > "$EXITIP_FILE"
         local strict_eff="$mss_strict"
         [ "$strict_eff" != "1" ] && [ -f "$MSSSTRICT_FILE" ] && strict_eff=1
-        if [ "$stealth_eff" = "1" ] && has_listeners "$nft_ip"; then
-            warn "на $nft_ip слушают сервисы — stealth НЕ включён (вход к ним молча дропать нельзя)"
-            stealth_eff=0
+        # stealth v1.5: только явный exit-ip + 2+ публичных IP + «тёмный» exit-ip.
+        # Отказ не ошибка apply: остальной пресет применяется как обычно.
+        if [ "$stealth_eff" = "1" ]; then
+            local sreason
+            if [ "$ip_explicit" != "1" ]; then
+                sreason="exit-ip не указан явно (--exit-ip IP)"
+            else
+                sreason=$(stealth_block_reason "$nft_ip")
+            fi
+            if [ -n "$sreason" ]; then
+                warn "stealth НЕ включён: $sreason"
+                warn "аудит портов и вердикт: tcp-fingerprint ports"
+                stealth_eff=0
+            fi
         fi
         write_nft_files "$nft_ip" "$p_ttl" "$strict_eff" "$ipid_flag" "$stealth_eff"
         # самопроверка: новые правила не должны ломать исходящую связь
@@ -610,7 +756,9 @@ cmd_apply() {
     fi
 
     log "пресет '$preset' применён и сохранён ($SYSCTL_FILE)"
-    [ "$stealth_eff" = "1" ] && log "STEALTH ВКЛ: ping и пробы портов на ${nft_ip:-exit-ip} не отвечают (отключить: apply <preset> --no-stealth)"
+    if [ "$stealth_eff" = "1" ]; then
+        log "STEALTH ВКЛ: $nft_ip полностью закрыт для входящих (ping/пробы портов молчи); отключить: apply <preset> --no-stealth"
+    fi
     echo -e "${C_G}──────────────────────────────────────────────────────────────${C_0}"
     echo -e "${C_G}  Настройки применены и уже действуют.${C_0}"
     echo -e "${C_Y}  Рекомендуется перезагрузить сервер (${C_0}${C_G}reboot${C_0}${C_Y}), чтобы убедиться,${C_0}"
@@ -629,11 +777,20 @@ cmd_status() {
     echo "файл:   ${SYSCTL_FILE} $([ -f "$SYSCTL_FILE" ] && echo '[есть]' || echo '[нет]')"
     [ -f "$EXITIP_FILE" ] && echo "exit-ip: $(cat "$EXITIP_FILE")"
     [ -f "$MSSSTRICT_FILE" ] && echo "mss-strict: вкл (MSS 1460 форсируется nft)"
-    local stealth_txt="выкл"
+    local stealth_txt="выкл" pref="" sreason=""
+    [ -f "$STEALTH_FILE" ] && pref="$(cat "$STEALTH_FILE")"
     if [ -f "$NFT_FILE" ] && grep -q 'echo-request' "$NFT_FILE" 2>/dev/null; then
-        stealth_txt="вкл (активна в nft)"
-    elif [ -f "$STEALTH_FILE" ]; then
-        [ "$(cat "$STEALTH_FILE")" = "1" ] && stealth_txt="вкл (запомнено, применится при apply)" || stealth_txt="выкл"
+        stealth_txt="вкл (активна в nft: входящие на exit-ip молча дропаются)"
+    elif [ "$pref" = "1" ]; then
+        local sip=""; [ -f "$EXITIP_FILE" ] && sip="$(cat "$EXITIP_FILE")"
+        sreason=$(stealth_block_reason "$sip")
+        if [ -n "$sreason" ]; then
+            stealth_txt="вкл, но НЕ активен: $sreason"
+        else
+            stealth_txt="вкл (запомнено, применится при apply)"
+        fi
+    elif [ "$pref" = "0" ]; then
+        stealth_txt="выкл (по выбору: --no-stealth)"
     fi
     echo "stealth: $stealth_txt"
     [ -f "$UNIT_FILE" ] && echo "nft-unit: $(systemctl is-active tcp-fingerprint-nft.service 2>/dev/null)"
@@ -754,6 +911,84 @@ cmd_verify() {
     return $rc
 }
 
+# ==================== аудит портов ===========================================
+# Полный список слушающих TCP/UDP с процессами, предупреждения о портах,
+# «выдающих сервер», и вердикт: возможен ли stealth на exit-ip.
+cmd_ports() {
+    local exitip=""
+    [ -f "$EXITIP_FILE" ] && exitip="$(cat "$EXITIP_FILE")"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --exit-ip) exitip="$2"; shift 2 ;;
+            *) die "неизвестный аргумент: $1" ;;
+        esac
+    done
+    need_root; ensure_tools
+
+    local pub_list pub_sp n_pub
+    pub_list=$(public_ipv4_list)
+    pub_sp=$(echo "$pub_list" | tr '\n' ' ')
+    n_pub=$(count_public_ipv4)
+    echo -e "${C_C}=== tcp-fingerprint ports — аудит слушающих портов ===${C_0}"
+    echo "публичные IPv4 (${n_pub:-0}): $(echo "$pub_list" | paste -sd, -)"
+    echo ""
+    printf "%-6s %-6s %-24s %s\n" "ПРОТО" "ПОРТ" "АДРЕС" "ПРОЦЕСС"
+    listeners_raw | sort -t$'\t' -k3,3n | while IFS=$'\t' read -r pr a pt proc; do
+        printf "%-6s %-6s %-24s %s\n" "$pr" "$pt" "$a" "${proc:--}"
+    done
+
+    # предупреждения: внешне видимые порты из таблицы «выдающих сервер»
+    local warns="" pr a pt proc d ispub i
+    while IFS=$'\t' read -r pr a pt proc; do
+        case "$a" in
+            127.*|::1|[::1]) continue ;;   # localhost снаружи не виден
+        esac
+        ispub=0
+        case "$a" in "*"|"0.0.0.0"|"[::]") ispub=1 ;; esac
+        if [ "$ispub" != "1" ]; then
+            for i in $pub_sp; do [ "$a" = "$i" ] && { ispub=1; break; }; done
+        fi
+        [ "$ispub" = "1" ] || continue
+        d=$(known_port_desc "$pt")
+        if [ -n "$d" ]; then
+            warns="${warns}  $pt/$pr ${proc:+($proc)} — $d\n"
+        else
+            # нестандартный порт на wildcard: отвечает на всех адресах, включая выходной
+            case "$a" in
+                "*"|"0.0.0.0"|"[::]")
+                    warns="${warns}  $pt/$pr ${proc:+($proc)} — слушает на всех адресах (0.0.0.0/*), отвечает и на выходном IP\n" ;;
+            esac
+        fi
+    done < <(listeners_raw | sort -t$'\t' -k3,3n)
+    echo ""
+    if [ -n "$warns" ]; then
+        echo -e "${C_Y}⚠ Порты, выдающие сервер (внешне видимые):${C_0}"
+        echo -e "$warns"
+        echo -e "${C_D}  совет: привязывайте сервисы к основному IP вместо 0.0.0.0/* —${C_0}"
+        echo -e "${C_D}  выходной адрес должен молчать${C_0}"
+    else
+        echo -e "${C_G}внешне видимых «серверных» портов не найдено${C_0}"
+    fi
+
+    # вердикт по exit-ip: та же логика, что в apply (stealth_block_reason)
+    echo ""
+    if [ -n "$exitip" ]; then
+        if ! ip_on_machine "$exitip"; then
+            echo -e "Вердикт для exit-ip ${C_Y}$exitip${C_0}: ${C_R}адрес не принадлежит серверу${C_0}"
+        else
+            local rs; rs=$(stealth_block_reason "$exitip")
+            if [ -n "$rs" ]; then
+                echo -e "Вердикт для exit-ip ${C_Y}$exitip${C_0}: ${C_R}stealth НЕВОЗМОЖЕН${C_0}"
+                echo "  причина: $rs"
+            else
+                echo -e "Вердикт для exit-ip ${C_G}$exitip${C_0}: ${C_G}тёмный (не слушает ничего) — stealth возможен${C_0}"
+            fi
+        fi
+    else
+        echo "exit-ip не задан — вердикт недоступен (задайте: tcp-fingerprint ports --exit-ip IP или п.8 меню)"
+    fi
+}
+
 cmd_uninstall() {
     local assume=0
     [ "${1:-}" = "-y" ] || [ "${1:-}" = "--yes" ] && assume=1
@@ -839,11 +1074,19 @@ Debian 12/13, работает из pipа или после установки �
         --mss-strict — форсировать MSS 1460 через nft, полезно при MTU != 1500.
         stealth — по умолчанию ВКЛ: входящие SYN/новый UDP/ping на exit IP
         молча дропаются, как это выглядит у Windows за роутером (~99% машин).
-        --no-stealth отключает. На IP со слушающими сервисами stealth не
-        включается (проверка ss -tln). stealth НЕ трогает исходящий трафик.
+        Требования: 2+ публичных IPv4 на сервере, exit-ip указан явно и на нём
+        не слушает ни один сервис (TCP и UDP, включая wildcard 0.0.0.0/*).
+        Если условие не выполнено, stealth не включится (остальной пресет
+        применяется как обычно), а в выводе будет конкретная причина.
+        --no-stealth отключает. stealth НЕ трогает исходящий трафик.
   verify [--ip X.X.X.X] [--dst HOST]
         Захватить живой SYN и сверить TTL/окно/wscale/timestamps/ECN/SACK/MSS,
         порядок опций SYN, исходящий порт (диапазон пресета) и IP ID (windows).
+  ports [--exit-ip IP]
+        Аудит слушающих портов: TCP/UDP, адрес привязки (0.0.0.0/* или конкретный
+        IP), процесс. Предупреждения о портах, «выдающих сервер» (SSH, HTTP/HTTPS,
+        панели, БД...), и вердикт: возможен ли stealth на exit-ip. Отказ stealth
+        при apply всегда сопровождается конкретным списком слушателей.
   status            Текущее состояние, значения ядра, оригиналы.
   install           Скопировать скрипт в /usr/local/sbin (появится команда tcp-fingerprint).
   uninstall [-y]    Вернуть оригинальные настройки и удалить ВСЁ, включая установленную
@@ -866,9 +1109,13 @@ Debian 12/13, работает из pipа или после установки �
   off      восстановить оригинальные настройки сервера
 
 Важно:
-  * stealth отключает ответ на ping и пробы портов у exit IP — это норма
-    (роутеры домашних пользователей делают то же самое), но диагностику
-    учитывайте; отключить: apply <preset> --no-stealth;
+  * stealth — это «тёмный» выходной IP: без входящих ответов (ping/пробы).
+    Он требует выделенный выходной адрес, на котором не слушает ничего:
+    порт 22 «слушает на 0.0.0.0» закрывает stealth для всех адресов сразу.
+    Сервисы привязывайте к основному IP, а не к выходному и не к 0.0.0.0;
+    stealth не прячет уже открытые порты, он делает тише закрытые.
+    Диагностика: ping на exit-ip и пробы портов будут молчать — это норма;
+    отключить: apply <preset> --no-stealth; аудит: tcp-fingerprint ports;
   * не поднимайте tcp_rmem[2]/net.core.rmem_max выше значений пресета —
     сломается window scale (tcp_wmem скрипт сознательно не трогает);
   * wscale 4 (iphone) ограничивает окно 1MB -> скорость одного соединения
@@ -891,8 +1138,9 @@ regen_nft_current() {
     [ -f "$MSSSTRICT_FILE" ] && strict=1
     [ "$preset" = "windows" ] && ipid=1
     [ -f "$STEALTH_FILE" ] && stealth="$(cat "$STEALTH_FILE")"
-    if [ "$stealth" = "1" ] && has_listeners "$ip"; then
-        warn "на $ip слушают сервисы — stealth применить нельзя"; return 1
+    if [ "$stealth" = "1" ]; then
+        local rs; rs=$(stealth_block_reason "$ip")
+        [ -n "$rs" ] && { warn "stealth применить нельзя: $rs"; return 1; }
     fi
     ensure_nft
     write_nft_files "$ip" "$ttl" "$strict" "$ipid" "$stealth"
@@ -908,20 +1156,24 @@ menu() {
     while true; do
         preset="не установлен"
         [ -f "$PRESET_FILE" ] && preset="$(cat "$PRESET_FILE")"
-        local ttl ts ecn sack rmem rmax mtu eip stealth_txt pr
+        local ttl ts ecn sack rmem rmax mtu eip stealth_txt stealth_reason pr
         ttl=$(sysctl_get net.ipv4.ip_default_ttl); ts=$(sysctl_get net.ipv4.tcp_timestamps)
         ecn=$(sysctl_get net.ipv4.tcp_ecn); sack=$(sysctl_get net.ipv4.tcp_sack)
         rmem=$(sysctl_get net.ipv4.tcp_rmem | tr '\t' ' '); rmax=$(sysctl_get net.core.rmem_max)
         pr=$(sysctl_get net.ipv4.ip_local_port_range | tr '\t' '-')
         mtu=$(detect_mtu); eip="-"
         [ -f "$EXITIP_FILE" ] && eip="$(cat "$EXITIP_FILE")"
-        stealth_txt="ВКЛ"
+        stealth_txt="ВКЛ"; stealth_reason=""
         [ -f "$STEALTH_FILE" ] && [ "$(cat "$STEALTH_FILE")" = "0" ] && stealth_txt="ВЫКЛ"
-        # предпочтение ВКЛ, но в nft-цепочки нет (отказ по слушателям) — показать как есть
+        # предпочтение ВКЛ, но в nft-цепочек нет — показать честную причину отказа
         if [ "$stealth_txt" = "ВКЛ" ] && [ -f "$PRESET_FILE" ] && [ -f "$NFT_FILE" ] \
            && ! grep -q 'echo-request' "$NFT_FILE" 2>/dev/null; then
             case "$(cat "$PRESET_FILE")" in
-                windows|android|iphone) stealth_txt="ВКЛ (не активен: сервисы на exit-ip)" ;;
+                windows|android|iphone)
+                    stealth_txt="ВКЛ (не активен)"
+                    local sip=""; [ -f "$EXITIP_FILE" ] && sip="$(cat "$EXITIP_FILE")"
+                    stealth_reason=$(stealth_block_reason "$sip")
+                    ;;
             esac
         fi
         echo ""
@@ -943,12 +1195,15 @@ menu() {
         echo -e "     ${C_D}вернуть исходные значения сервера, оставаясь под управлением${C_0}"
         echo -e "  ${C_C}5${C_0}) Статус — ${C_D}значения ядра и что чем управляется${C_0}"
         echo -e "  ${C_C}6${C_0}) Проверка (verify) — ${C_D}живой SYN: 10 полей, порядок опций, порты, IP ID${C_0}"
-        echo -e "  ${C_C}7${C_0}) Выходящий IP: $eip — сменить"
+        echo -e "  ${C_C}7${C_0}) Аудит портов — ${C_D}все слушающие TCP/UDP с процессами,"
+        echo -e "     ${C_D}«выдающие сервер» порты и вердикт по exit-ip${C_0}"
+        echo -e "  ${C_C}8${C_0}) Выходящий IP: $eip — сменить"
         echo -e "     ${C_D}к нему привязаны nft-страховка TTL/MSS и счётчик IP ID${C_0}"
-        echo -e "  ${C_C}8${C_0}) Stealth: ${stealth_txt} — переключить"
+        echo -e "  ${C_C}9${C_0}) Stealth: ${stealth_txt} — переключить"
         echo -e "     ${C_D}молча дропать входящие SYN/UDP/ping на exit-ip — как у Windows"
-        echo -e "     ${C_D}за роутером (~99% машин). Выключить, если нужен ping/сервис на нём${C_0}"
-        echo -e "  ${C_C}9${C_0}) Установить в /usr/local/sbin"
+        echo -e "     ${C_D}за роутером. Требует: 2+ публичных IP, exit-ip без слушающих сервисов${C_0}"
+        [ -n "$stealth_reason" ] && echo -e "     ${C_Y}причина неактивности: $stealth_reason${C_0}"
+        echo -e "  ${C_C}10${C_0}) Установить в /usr/local/sbin"
         echo -e "     ${C_D}после этого команда tcp-fingerprint доступна из любого места${C_0}"
         echo -e "  ${C_C}U${C_0}) ${C_R}UNINSTALL${C_0} — удалить всё и вернуть оригиналы"
         echo -e "  ${C_C}0${C_0}) Выход"
@@ -967,7 +1222,8 @@ menu() {
             4) ( ASSUME_YES=1 cmd_apply off ) ;;
             5) ( cmd_status ) ;;
             6) ( ASSUME_YES=1 cmd_verify ) ;;
-            7)
+            7) ( cmd_ports ) ;;
+            8)
                 printf "Выходящий IP (Enter — оставить): "
                 read -r newip
                 if [ -n "$newip" ]; then
@@ -981,7 +1237,7 @@ menu() {
                     esac
                 fi
                 ;;
-            8)
+            9)
                 local cur=1 new=0
                 [ -f "$STEALTH_FILE" ] && cur="$(cat "$STEALTH_FILE")"
                 [ "$cur" = "0" ] && new=1
@@ -1002,7 +1258,7 @@ menu() {
                 esac
                 ;;
             U|u|у|У) ( cmd_uninstall ) ;;
-            9) ( cmd_install ) ;;
+            10) ( cmd_install ) ;;
             0|q|Q|й|Й) echo "Выход."; return 0 ;;
             *) echo -e "${C_R}нет такого пункта${C_0}" ;;
         esac
@@ -1028,6 +1284,7 @@ main() {
         apply)      need_root; ensure_tools; cmd_apply "$@" ;;
         status)     need_root; ensure_tools; cmd_status ;;
         verify)     ASSUME_YES=${ASSUME_YES:-0}; need_root; ensure_tools; cmd_verify "$@" ;;
+        ports)      need_root; ensure_tools; cmd_ports "$@" ;;
         off)        need_root; ensure_tools; cmd_apply off "$@" ;;
         uninstall)  cmd_uninstall "$@" ;;
         install)    cmd_install ;;
