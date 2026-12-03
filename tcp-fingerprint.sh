@@ -32,7 +32,7 @@
 # ============================================================================
 set -u
 
-VERSION="1.2.0"
+VERSION="1.2.1"
 NAME="tcp-fingerprint"
 
 # --- управляемые файлы ------------------------------------------------------
@@ -519,7 +519,7 @@ cmd_verify() {
     function_row "sack" "$sack" "1" "$([ "$sack" = "1" ] && echo 1 || echo 0)"
     function_row "mss" "$mss" "$e_mss" "$([ "$mss" = "$e_mss" ] && echo 1 || echo 0)"
     echo -e "${C_D}живая проверка JA4T: https://browserleaks.com/ip (TCP/IP Fingerprint)${C_0}"
-    # код возврата: 0 если всё сошлось
+    # код возврата: 0 если всё сошлось (return, не exit — чтобы не убивать меню)
     local rc=0
     [ "$ttl" = "${e_ttl:-}" ] || rc=1
     [ "$ts" = "${e_ts:-}" ] || rc=1
@@ -527,7 +527,7 @@ cmd_verify() {
     [ "$ece" = "0" ] || rc=1
     [ "$sack" = "1" ] || rc=1
     [ "$mss" = "$e_mss" ] || rc=1
-    exit $rc
+    return $rc
 }
 
 cmd_uninstall() {
@@ -623,11 +623,12 @@ menu() {
                 local p; [ "$ans" = "1" ] && p=windows; [ "$ans" = "2" ] && p=android; [ "$ans" = "3" ] && p=iphone
                 local extra=""
                 [ "$eip" != "-" ] && extra="--exit-ip $eip"
-                ASSUME_YES=1 cmd_apply "$p" $extra
+                # под-оболочка: любой die внутри не выкидывает из меню
+                ( ASSUME_YES=1 cmd_apply "$p" $extra )
                 ;;
-            4) ASSUME_YES=1 cmd_apply off ;;
-            5) cmd_status ;;
-            6) ASSUME_YES=1 cmd_verify ;;
+            4) ( ASSUME_YES=1 cmd_apply off ) ;;
+            5) ( cmd_status ) ;;
+            6) ( ASSUME_YES=1 cmd_verify ) ;;
             7)
                 printf "Выходящий IP (Enter — оставить): "
                 read -r newip
@@ -637,12 +638,12 @@ menu() {
                     case "$preset" in
                         windows|android|iphone)
                             log "переприменяю пресет $preset с новым exit-ip..."
-                            ASSUME_YES=1 cmd_apply "$preset" --exit-ip "$newip"
+                            ( ASSUME_YES=1 cmd_apply "$preset" --exit-ip "$newip" )
                             ;;
                     esac
                 fi
                 ;;
-            8) cmd_uninstall ;;
+            8) ( cmd_uninstall ) ;;
             0|q|Q) echo "Выход."; return 0 ;;
             *) echo -e "${C_R}нет такого пункта${C_0}" ;;
         esac
