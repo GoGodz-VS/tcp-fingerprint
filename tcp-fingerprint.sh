@@ -33,7 +33,7 @@
 # ============================================================================
 set -u
 
-VERSION="1.3.3"
+VERSION="1.3.4"
 NAME="tcp-fingerprint"
 RAW_URL="https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh"
 MENU_MODE=0   # 1 когда действие вызвано из интерактивного меню
@@ -472,7 +472,7 @@ cmd_apply() {
     log "калибрую окно под $p_win байт (wscale $p_ws)${src:+, источник $src}..."
     local rmem1 rmem2
     rmem2=$space
-    rmem1=$(calibrate_window "$p_win" "$rmem2" "$src" "1.1.1.1")
+    rmem1=$(calibrate_window "$p_win" "$rmem2" "$src" "${TCPF_DST:-1.1.1.1}")
 
     # финальная запись и применение
     write_sysctl_file "$preset" "$rmem1" "$rmem2" "$rmem2" "$p_ttl" "$p_ts"
@@ -532,7 +532,7 @@ cmd_status() {
 }
 
 cmd_verify() {
-    local ip="" dst="1.1.1.1"
+    local ip="" dst="${TCPF_DST:-1.1.1.1}"
     while [ $# -gt 0 ]; do
         case "$1" in
             --ip) ip="$2"; shift 2 ;;
@@ -801,5 +801,11 @@ main() {
         *) die "неизвестная команда '$cmd' (см. tcp-fingerprint.sh help)" ;;
     esac
 }
+
+# автоочистка: запущено из /tmp (меню-однострочник) — убрать файл за собой при выходе.
+# Чужие файлы и установленные копии не трогаются — только наш путь.
+case "${BASH_SOURCE[0]}" in
+    /tmp/tcp-fingerprint.sh) trap 'rm -f /tmp/tcp-fingerprint.sh' EXIT ;;
+esac
 
 main "$@"
