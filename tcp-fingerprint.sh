@@ -600,7 +600,10 @@ cmd_apply() {
             warn "nft-правила v2 сломали исходящую связь — откатываю IP ID/stealth, оставляю TTL/MSS"
             write_nft_files "$nft_ip" "$p_ttl" "$strict_eff" 0 0
         fi
-        log "nft-страховка установлена для $nft_ip (unit: tcp-fingerprint-nft)${ipid_flag:+, IP ID}${stealth_eff:+, stealth}"
+        local extras=""
+        [ "$ipid_flag" = "1" ]   && extras="$extras, IP ID"
+        [ "$stealth_eff" = "1" ] && extras="$extras, stealth"
+        log "nft-страховка установлена для $nft_ip (unit: tcp-fingerprint-nft)$extras"
     else
         warn "не удалось определить исходящий IP — nft-страховка/IP ID/stealth пропущены"
     fi
