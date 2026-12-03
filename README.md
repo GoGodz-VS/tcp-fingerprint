@@ -1,0 +1,91 @@
+# tcp-fingerprint
+
+Управляемый TCP/IP-отпечаток сервера под выбранную ОС — Debian 12 / 13, bash, без зависимостей
+(кроме `tcpdump` для встроенной верификации, ставится по запросу).
+
+Скрипт заставляет **исходящий** TCP-трафик сервера выглядеть для пассивных детекторов
+(DPI-системы, p0f, JA4T, browserleaks и т.п.) как трафик Windows, Android или iPhone.
+Типичное применение — выходная нода VPN/proxy: сайты видят «обычного пользователя»,
+а не Linux-сервер.
+
+## Быстрый старт (одна команда, без установки)
+
+```bash
+# приватный репозиторий: подставьте свой fine-grained PAT (право Contents: Read)
+curl -fsSL -H "Authorization: Bearer <PAT>" \
+  https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh \
+  | bash -s -- apply windows --exit-ip 203.0.113.10 -y
+
+# если репозиторий публичный — короче:
+curl -fsSL https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh \
+  | bash -s -- apply windows --exit-ip 203.0.113.10 -y
+```
+
+`--exit-ip` — выходящий IP (если у сервера несколько адресов и VPN-трафик уходит с конкретного):
+включает nft-страховку TTL именно для этого адреса и калибровку окна с него как источника.
+
+## Пресеты
+
+| Пресет | TTL | Timestamps | Окно SYN | WScale | Совпадение с реальной ОС |
+|---|---|---|---|---|---|
+| `windows` | 128 | нет | 64240 | 8 | **full** — JA4T неотличим от Win10/11: `64240_2-1-1-4-1-3_1460_8` |
+| `android` | 64 | да | 65535 | 9 | **full** — стек Linux ≈ Android, порядок опций совпадает |
+| `iphone`  | 64 | да | 65535 | 4 | **partial** — параметры совпадают, но порядок TCP-опций iOS (`mss,nop,ws,nop,nop,ts,sok,eol`) невоспроизводим через sysctl |
+| `off` | — | — | — | — | восстановить оригинальные настройки сервера |
+
+Эталоны: живые замеры (browserleaks JA4T) + база сигнатур [p0f](https://github.com/p0f/p0f)
+и описание [JA4T (FoxIO)](https://foxio.io/blog/ja4t-tcp-fingerprinting).
+
+⚠️ `iphone` жертвует скоростью: wscale 4 требует `rmem_max=512KB` → потолок окна ~1MB.
+Если скорость важнее точности — берите `windows`/`android`.
+
+## Команды
+
+```
+tcp-fingerprint apply <windows|android|iphone|off> [--exit-ip IP] [-y]
+tcp-fingerprint status                 # текущий пресет и значения ядра
+tcp-fingerprint verify [--ip IP]       # захват живого SYN, сверка с пресетом (PASS/FAIL)
+tcp-fingerprint uninstall [-y]         # вернуть всё как было и удалить файлы
+```
+
+`verify` сам сбрасывает кэш `ip tcp_metrics` (иначе старый wscale кэшируется по хостам-получателям).
+
+## Что именно делает скрипт
+
+| Параметр | Как управляется | Проверено на ядрах |
+|---|---|---|
+| TTL | `net.ipv4.ip_default_ttl` | 6.1, 6.12 |
+| TCP timestamps | `net.ipv4.tcp_timestamps` | 6.1, 6.12 |
+| Окно в SYN | `net.ipv4.tcp_rmem[1]`, **автокалибровка** по фактическому SYN | 6.12 |
+| Window Scale | `max(tcp_rmem[2], net.core.rmem_max)` → `ilog2(space)−15`: ws8→8MB, ws9→16MB, ws4→512KB | 6.12 |
+| MSS | не трогается — при MTU 1500 ядро и так шлёт 1460 | — |
+
+Управляемые файлы (все удаляются при `uninstall`):
+
+- `/etc/sysctl.d/99-zz-tcp-fingerprint.conf` — имя выбрано так, чтобы грузиться **последним**
+- `/etc/tcp-fingerprint.nft` + `tcp-fingerprint-nft.service` — страховка TTL на выходящем IP (только при `--exit-ip`)
+- `/var/lib/tcp-fingerprint/` — оригинальные значения, текущий пресет, бэкапы чужих конфигов
+
+Скрипт **не трогает**: sshd, fail2ban, docker, чужие nft-таблицы (sniwatch/nodeguard и т.п.).
+Конфликтующие ключи в чужих sysctl-файлах (например `99-tuning.conf` от установщика панели)
+комментируются с бэкапом и восстанавливаются при `off`/`uninstall`.
+
+## Проверка результата
+
+```bash
+tcp-fingerprint verify
+```
+или живьём: открыть `https://browserleaks.com/ip` → секция *TCP/IP Fingerprint*
+(поле *OS* и *JA4T*; для `windows` сайт должен показывать **Windows**).
+
+## Откат
+
+```bash
+tcp-fingerprint apply off -y     # вернуть оригинальные настройки, остаться под управлением скрипта
+tcp-fingerprint uninstall -y     # вернуть всё и удалить файлы скрипта
+```
+
+## Совместимость
+
+Debian 12 (bookworm, ядро 6.1) и Debian 13 (trixie, ядро 6.12). systemd + nftables обязательны.
+Требуется root. Тестировано на реальном сервере с Docker/Remnawave-node/nginx/nftables-sniwatch.
