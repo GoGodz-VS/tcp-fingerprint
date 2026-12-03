@@ -45,7 +45,7 @@
 # ============================================================================
 set -u
 
-VERSION="1.7.0"
+VERSION="1.7.1"
 NAME="tcp-fingerprint"
 RAW_URL="https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh"
 MENU_MODE=0   # 1 когда действие вызвано из интерактивного меню
@@ -1417,6 +1417,10 @@ exit-ip $eip · stealth: $sshort"
 menu_bash() {
     MENU_MODE=1
     local sel=0 i n key k
+    local -a rto=()
+    # живой TTY: ждать клавишу сколько угодно (закрытие окна убьёт процесс по
+    # SIGHUP — таймер не нужен); пайп/скрипт: 60 секунд, чтобы не висеть вечно
+    [ -t 0 ] || rto=(-t 60)
     local -a items hints
     while true; do
         # --- состояния для шапки и пунктов ---
@@ -1491,7 +1495,7 @@ menu_bash() {
         # таймаут 10 мин: если ввод кончился (пайп/обрыв сессии без SIGHUP) —
         # выходим, а не висим в read вечно; живой пользователь за 10 мин нажмёт что-то
         key=""
-        IFS= read -rsn1 -t 600 key || {
+        IFS= read -rsn1 "${rto[@]}" key || {
             printf '\n%s\n' "Ввод не поступает — выход из меню."
             return 0
         }
@@ -1514,7 +1518,7 @@ menu_bash() {
                 printf "\n%s" "Нажмите Enter..."
                 # любое посимвольное чтение (не строчный read -r): смешение
                 # raw/canonical режимов tty при pty-вводе теряет символы
-                IFS= read -rsn1 -t 600 || true
+                IFS= read -rsn1 "${rto[@]}" || true
                 ;;
             [1-9])
                 printf '\033[H\033[2J'
@@ -1528,13 +1532,13 @@ menu_bash() {
                 if [ "$idx" -eq 10 ]; then echo "Выход."; return 0; fi
                 run_menu_action "$idx"
                 printf "\n%s" "Нажмите Enter..."
-                IFS= read -rsn1 -t 600 || true
+                IFS= read -rsn1 "${rto[@]}" || true
                 ;;
             u|U|у|У)
                 printf '\033[H\033[2J'
                 ( cmd_uninstall )
                 printf "\n%s" "Нажмите Enter..."
-                IFS= read -rsn1 -t 600 || true ;;
+                IFS= read -rsn1 "${rto[@]}" || true ;;
             0|q|Q|й|Й)
                 echo ""; echo "Выход."; return 0 ;;
         esac
