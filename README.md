@@ -11,7 +11,7 @@
 ## Одна команда: интерактивное меню и установка в систему
 
 ```bash
-wget -qO /tmp/tcp-fingerprint.sh https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh && bash /tmp/tcp-fingerprint.sh
+wget -qO /tmp/tcp-fingerprint.sh --timeout=15 --tries=2 https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh && bash /tmp/tcp-fingerprint.sh
 ```
 
 Откроется цветное меню (apply / status / verify / uninstall). Установка в систему —
@@ -20,14 +20,14 @@ wget -qO /tmp/tcp-fingerprint.sh https://raw.githubusercontent.com/GoGodz-VS/tcp
 ## Одна команда, без установки (сразу применить пресет)
 
 ```bash
-wget -qO- https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh \
+wget -qO- --timeout=15 --tries=2 https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh \
   | bash -s -- apply windows --exit-ip 203.0.113.10 -y
 ```
 
 или через curl:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh \
+curl -fsSL --max-time 30 https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh \
   | bash -s -- apply windows --exit-ip 203.0.113.10 -y
 ```
 
@@ -174,6 +174,6 @@ Debian 12 (bookworm, ядро 6.1) и Debian 13 (trixie, ядро 6.12). systemd
 wget-однострочники могут скачивать предыдущую версию. Свежий файл всегда доступен через API:
 
 ```bash
-curl -sH "Accept: application/vnd.github.raw" \
+curl -s --max-time 30 -H "Accept: application/vnd.github.raw" \
   https://api.github.com/repos/GoGodz-VS/tcp-fingerprint/contents/tcp-fingerprint.sh -o tcp-fingerprint.sh
 ```

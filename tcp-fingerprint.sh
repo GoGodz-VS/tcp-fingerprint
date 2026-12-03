@@ -33,7 +33,7 @@
 # ============================================================================
 set -u
 
-VERSION="1.3.4"
+VERSION="1.3.5"
 NAME="tcp-fingerprint"
 RAW_URL="https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh"
 MENU_MODE=0   # 1 когда действие вызвано из интерактивного меню
@@ -647,7 +647,8 @@ cmd_install() {
     local tmp; tmp=$(mktemp)
     log "скачиваю: $RAW_URL"
     if command -v wget >/dev/null 2>&1; then
-        wget -qO "$tmp" "$RAW_URL" 2>/dev/null
+        # таймауты обязательны: без них wget вечно висит на заглохшем соединении CDN
+        wget -qO "$tmp" --timeout=15 --tries=2 "$RAW_URL" 2>/dev/null
     elif command -v curl >/dev/null 2>&1; then
         curl -fsSL -o "$tmp" "$RAW_URL" 2>/dev/null
     else
