@@ -45,7 +45,7 @@
 # ============================================================================
 set -u
 
-VERSION="1.6.0"
+VERSION="1.7.0"
 NAME="tcp-fingerprint"
 RAW_URL="https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh"
 MENU_MODE=0   # 1 когда действие вызвано из интерактивного меню
@@ -1079,9 +1079,10 @@ Debian 12/13, работает из pipа или после установки �
   help              Эта справка.
 
 Зависимости: ядро-утилиты (sysctl/ip/ss/awk/grep) есть в любой Debian; nft нужен
-для --exit-ip, IP ID и stealth; tcpdump — для калибровки и verify. В меню
-отсутствующие пакеты предлагается установить прямо из скрипта; в CLI печатается
-команда установки.
+для --exit-ip, IP ID и stealth; tcpdump — для калибровки и verify. Меню использует
+whiptail — он входит в Debian 12/13 по умолчанию; если его нет, используется
+простое bash-меню со стрелками. В меню отсутствующие пакеты предлагается
+установить прямо из скрипта; в CLI печатается команда установки.
 
 Пресеты (JA4T-совместимость):
   windows  TTL 128, без TS, окно 64240, wscale 8, порты 49152-65535,
@@ -1133,6 +1134,48 @@ regen_nft_current() {
         warn "связь сломалась — откатываю stealth"; write_nft_files "$ip" "$ttl" "$strict" "$ipid" 0
     fi
     log "nft перегенерирована для $ip (stealth: $([ "$stealth" = "1" ] && echo ВКЛ || echo ВЫКЛ))"
+}
+
+# ==================== переключатель stealth (меню) ===========================
+# Глобальная STEALTH_MSG: причина отказа или пусто. Включение — ТОЛЬКО если
+# условия выполнены (иначе состояние не меняется, никаких циклов «вкл/выкл»);
+# выключение — всегда возможно.
+STEALTH_MSG=""
+stealth_toggle() {
+    STEALTH_MSG=""
+    local cur=0
+    [ -f "$STEALTH_FILE" ] && cur="$(cat "$STEALTH_FILE")"
+    local eip="не задан"; [ -f "$EXITIP_FILE" ] && eip="$(cat "$EXITIP_FILE")"
+    local preset; preset="$(cat "$PRESET_FILE" 2>/dev/null || echo none)"
+    if [ "$cur" = "0" ]; then
+        # хотят ВКЛЮЧИТЬ — сначала проверяем условия
+        local rs=""
+        [ "$eip" = "не задан" ] && rs="exit-ip не указан (--exit-ip IP или пункт «Выходящий IP»)"
+        [ -z "$rs" ] && rs=$(stealth_block_reason "$eip")
+        if [ -n "$rs" ]; then
+            STEALTH_MSG="$rs"
+            return 0
+        fi
+        echo 1 > "$STEALTH_FILE"
+    else
+        echo 0 > "$STEALTH_FILE"
+    fi
+    local new; new="$(cat "$STEALTH_FILE")"
+    case "$preset" in
+        windows|android|iphone)
+            if [ -f "$NFT_FILE" ]; then
+                ( regen_nft_current )
+            else
+                local newflag="--no-stealth"
+                [ "$new" = "1" ] && newflag="--stealth"
+                local extra="$newflag"
+                [ "$eip" != "не задан" ] && extra="--exit-ip $eip $newflag"
+                log "переприменяю пресет $preset со stealth=$new..."
+                ( ASSUME_YES=1 cmd_apply "$preset" $extra )
+            fi
+            ;;
+        *) log "stealth = $new (применится при следующем apply)" ;;
+    esac
 }
 
 # ==================== состояния для меню (честные и однозначные) =============
@@ -1234,26 +1277,8 @@ run_menu_action() { # $1 = индекс 0..10
             fi
             ;;
         8)
-            # ВАЖНО: флаг для apply берём по НОВОМУ значению (после переключения),
-            # иначе apply перезапишет настройку старым состоянием
-            local cur=1 new=0 newflag="--no-stealth"
-            [ -f "$STEALTH_FILE" ] && cur="$(cat "$STEALTH_FILE")"
-            [ "$cur" = "0" ] && { new=1; newflag="--stealth"; }
-            echo "$new" > "$STEALTH_FILE"
-            local preset; preset="$(cat "$PRESET_FILE" 2>/dev/null || echo none)"
-            case "$preset" in
-                windows|android|iphone)
-                    if [ -f "$NFT_FILE" ]; then
-                        ( regen_nft_current )
-                    else
-                        local extra="$newflag"
-                        [ "$eip" != "не задан" ] && extra="--exit-ip $eip $newflag"
-                        log "переприменяю пресет $preset со stealth=$new..."
-                        ( ASSUME_YES=1 cmd_apply "$preset" $extra )
-                    fi
-                    ;;
-                *) log "stealth = $new (применится при следующем apply)" ;;
-            esac
+            stealth_toggle
+            [ -n "$STEALTH_MSG" ] && warn "stealth включить нельзя: $STEALTH_MSG"
             ;;
         9) ( cmd_install ) ;;
         10) ( cmd_uninstall ) ;;
@@ -1261,11 +1286,133 @@ run_menu_action() { # $1 = индекс 0..10
 }
 
 # ==================== интерактивное меню =====================================
-# Полноэкранное стрелочное меню (чистый bash, ноль зависимостей): ↑/↓ + Enter.
-# Цифры 1-9 и u работают как быстрый ввод — для терминалов без стрелок.
-# Экран перерисовывается (не скроллится), выбранный пункт подсвечен,
-# под его списком — подсказка выбранного пункта.
+# Основное — whiptail (входит в Debian 12/13 по умолчанию, Priority: important):
+# TUI-окна с рамками, стрелки + Enter, вывод действий в прокручиваемых окнах.
+# Если whiptail вдруг нет — fallback на bash-меню со стрелками (menu_bash).
 menu() {
+    MENU_MODE=1
+    if command -v whiptail >/dev/null 2>&1; then
+        menu_whiptail
+    else
+        menu_bash
+    fi
+}
+
+# прогнать команду и показать её вывод в окне с прокруткой
+wt_box() { # $1 = заголовок окна, остальные = команда с аргументами
+    local title="$1"; shift
+    local f
+    f=$(mktemp /tmp/tcpf-box.XXXXXX)
+    ( "$@" ) > "$f" 2>&1 </dev/null
+    whiptail --title "$title" --scrolltext --textbox "$f" 26 84 >/dev/tty 2>&1 || true
+    rm -f "$f"
+}
+
+menu_whiptail() {
+    local ttl ts ecn sack rmax pr mtu eip
+    while true; do
+        # --- состояния для инфо-шапки и пунктов ---
+        ttl=$(sysctl_get net.ipv4.ip_default_ttl); ts=$(sysctl_get net.ipv4.tcp_timestamps)
+        ecn=$(sysctl_get net.ipv4.tcp_ecn); sack=$(sysctl_get net.ipv4.tcp_sack)
+        rmax=$(sysctl_get net.core.rmem_max)
+        pr=$(sysctl_get net.ipv4.ip_local_port_range | tr '\t' '-')
+        mtu=$(detect_mtu); eip="не задан"
+        [ -f "$EXITIP_FILE" ] && eip="$(cat "$EXITIP_FILE")"
+        local sfull sshort
+        sfull=$(stealth_display); sshort=$(stealth_display short)
+        local info="пресет: $(preset_display)
+TTL $ttl · timestamps $([ "$ts" = "0" ] && echo выкл || echo вкл) · ECN $([ "$ecn" = "2" ] && echo выкл || echo вкл) · SACK $([ "$sack" = "1" ] && echo вкл || echo выкл) · MTU ${mtu:-?}
+wscale $(wscale_from_rmax "$rmax") (буфер rmem_max $(humansize "$rmax")) · исходящие порты $pr
+exit-ip $eip · stealth: $sshort"
+        [ "$sshort" = "ожидает" ] && info+=" — ${sfull#ожидает: }"
+
+        local choice rc
+        choice=$(whiptail --title "tcp-fingerprint v$VERSION" --menu "$info" 26 84 12 \
+            "1"  "Применить WINDOWS — полный клон Win10/11 (JA4T full)" \
+            "2"  "Применить ANDROID — стек Linux как у Android (full)" \
+            "3"  "Применить IPHONE — параметры iOS (partial ⚠ скорость)" \
+            "4"  "Отключить отпечаток (OFF)" \
+            "5"  "Статус" \
+            "6"  "Verify — живая проверка SYN (10 полей)" \
+            "7"  "Аудит портов — слушающие TCP/UDP + вердикт" \
+            "8"  "Выходящий IP: $eip" \
+            "9"  "Stealth: [$sshort]" \
+            "10" "Установить в /usr/local/sbin" \
+            "11" "Удалить всё (uninstall)" \
+            3>&1 1>&2 2>&3)
+        rc=$?
+        [ "$rc" != "0" ] && { echo "Выход."; return 0; }
+
+        local sflag="--stealth"
+        [ -f "$STEALTH_FILE" ] && [ "$(cat "$STEALTH_FILE")" = "0" ] && sflag="--no-stealth"
+        case "$choice" in
+            1|2|3)
+                local p=windows
+                [ "$choice" = "2" ] && p=android
+                [ "$choice" = "3" ] && p=iphone
+                local extra="$sflag"
+                [ "$eip" != "не задан" ] && extra="--exit-ip $eip $sflag"
+                # под-оболочка: die внутри не выкидывает из меню
+                wt_box "Применение: $p" cmd_apply "$p" $extra
+                ;;
+            4) wt_box "OFF" cmd_apply off ;;
+            5) wt_box "Статус" cmd_status ;;
+            6) wt_box "Verify" cmd_verify ;;
+            7) wt_box "Аудит портов" cmd_ports ;;
+            8)
+                local newip preset
+                newip=$(whiptail --title "Выходящий IP" --inputbox \
+"IP, с которого уходит трафик: к нему привязаны nft-страховка TTL/MSS, счётчик IP ID и stealth.
+Пусто и OK — оставить как есть." 13 68 "${eip/не задан/}" 3>&1 1>&2 2>&3) || continue
+                [ -z "$newip" ] && continue
+                if ! ip_on_machine "$newip"; then
+                    whiptail --title "Ошибка" --msgbox \
+"$newip не принадлежит этому серверу.
+Проверьте адрес: ip -4 addr" 10 60
+                    continue
+                fi
+                echo "$newip" > "$EXITIP_FILE"
+                preset="$(cat "$PRESET_FILE" 2>/dev/null || echo none)"
+                case "$preset" in
+                    windows|android|iphone)
+                        wt_box "Смена exit-ip" cmd_apply "$preset" --exit-ip "$newip" "$sflag" ;;
+                esac
+                ;;
+            9)
+                local outf
+                outf=$(mktemp /tmp/tcpf-st.XXXXXX)
+                stealth_toggle > "$outf" 2>&1
+                if [ -n "$STEALTH_MSG" ]; then
+                    whiptail --title "Stealth недоступен" --msgbox \
+"Stealth включить нельзя: $STEALTH_MSG
+
+Требования stealth:
+· на сервере 2+ публичных IPv4
+· exit-ip указан явно (пункт «Выходящий IP»)
+· на exit-ip не слушает ни один сервис (TCP и UDP, включая 0.0.0.0/*)
+
+Подробный аудит: пункт «Аудит портов»." 17 72
+                else
+                    whiptail --title "Stealth" --msgbox "Stealth: $(stealth_display short)." 9 50
+                fi
+                [ -s "$outf" ] && whiptail --title "Stealth — вывод" --scrolltext --textbox "$outf" 22 82 >/dev/tty 2>&1
+                rm -f "$outf"
+                ;;
+            10) wt_box "Установка" cmd_install ;;
+            11)
+                if whiptail --title "Удаление" --yesno \
+"Удалить tcp-fingerprint и вернуть оригинальные настройки сервера?" 10 62
+                then
+                    wt_box "Uninstall" cmd_uninstall -y
+                fi ;;
+        esac
+    done
+}
+
+# ---- fallback: bash-меню (если whiptail отсутствует) ------------------------
+# Полноэкранное стрелочное меню (чистый bash): ↑/↓ + Enter, цифры как быстрый
+# ввод. Экран перерисовывается, выбранный пункт подсвечен, снизу — подсказка.
+menu_bash() {
     MENU_MODE=1
     local sel=0 i n key k
     local -a items hints
