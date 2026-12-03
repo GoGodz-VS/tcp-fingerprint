@@ -45,7 +45,7 @@
 # ============================================================================
 set -u
 
-VERSION="1.5.0"
+VERSION="1.6.0"
 NAME="tcp-fingerprint"
 RAW_URL="https://raw.githubusercontent.com/GoGodz-VS/tcp-fingerprint/main/tcp-fingerprint.sh"
 MENU_MODE=0   # 1 когда действие вызвано из интерактивного меню
@@ -777,22 +777,7 @@ cmd_status() {
     echo "файл:   ${SYSCTL_FILE} $([ -f "$SYSCTL_FILE" ] && echo '[есть]' || echo '[нет]')"
     [ -f "$EXITIP_FILE" ] && echo "exit-ip: $(cat "$EXITIP_FILE")"
     [ -f "$MSSSTRICT_FILE" ] && echo "mss-strict: вкл (MSS 1460 форсируется nft)"
-    local stealth_txt="выкл" pref="" sreason=""
-    [ -f "$STEALTH_FILE" ] && pref="$(cat "$STEALTH_FILE")"
-    if [ -f "$NFT_FILE" ] && grep -q 'echo-request' "$NFT_FILE" 2>/dev/null; then
-        stealth_txt="вкл (активна в nft: входящие на exit-ip молча дропаются)"
-    elif [ "$pref" = "1" ]; then
-        local sip=""; [ -f "$EXITIP_FILE" ] && sip="$(cat "$EXITIP_FILE")"
-        sreason=$(stealth_block_reason "$sip")
-        if [ -n "$sreason" ]; then
-            stealth_txt="вкл, но НЕ активен: $sreason"
-        else
-            stealth_txt="вкл (запомнено, применится при apply)"
-        fi
-    elif [ "$pref" = "0" ]; then
-        stealth_txt="выкл (по выбору: --no-stealth)"
-    fi
-    echo "stealth: $stealth_txt"
+    echo "stealth: $(stealth_display)"
     [ -f "$UNIT_FILE" ] && echo "nft-unit: $(systemctl is-active tcp-fingerprint-nft.service 2>/dev/null)"
     echo "--- текущие значения ядра ---"
     echo "net.ipv4.ip_default_ttl = $(sysctl_get net.ipv4.ip_default_ttl)"
@@ -1150,120 +1135,253 @@ regen_nft_current() {
     log "nft перегенерирована для $ip (stealth: $([ "$stealth" = "1" ] && echo ВКЛ || echo ВЫКЛ))"
 }
 
-menu() {
-    local ans preset
-    MENU_MODE=1
-    while true; do
-        preset="не установлен"
-        [ -f "$PRESET_FILE" ] && preset="$(cat "$PRESET_FILE")"
-        local ttl ts ecn sack rmem rmax mtu eip stealth_txt stealth_reason pr
-        ttl=$(sysctl_get net.ipv4.ip_default_ttl); ts=$(sysctl_get net.ipv4.tcp_timestamps)
-        ecn=$(sysctl_get net.ipv4.tcp_ecn); sack=$(sysctl_get net.ipv4.tcp_sack)
-        rmem=$(sysctl_get net.ipv4.tcp_rmem | tr '\t' ' '); rmax=$(sysctl_get net.core.rmem_max)
-        pr=$(sysctl_get net.ipv4.ip_local_port_range | tr '\t' '-')
-        mtu=$(detect_mtu); eip="-"
-        [ -f "$EXITIP_FILE" ] && eip="$(cat "$EXITIP_FILE")"
-        stealth_txt="ВКЛ"; stealth_reason=""
-        [ -f "$STEALTH_FILE" ] && [ "$(cat "$STEALTH_FILE")" = "0" ] && stealth_txt="ВЫКЛ"
-        # предпочтение ВКЛ, но в nft-цепочек нет — показать честную причину отказа
-        if [ "$stealth_txt" = "ВКЛ" ] && [ -f "$PRESET_FILE" ] && [ -f "$NFT_FILE" ] \
-           && ! grep -q 'echo-request' "$NFT_FILE" 2>/dev/null; then
-            case "$(cat "$PRESET_FILE")" in
-                windows|android|iphone)
-                    stealth_txt="ВКЛ (не активен)"
-                    local sip=""; [ -f "$EXITIP_FILE" ] && sip="$(cat "$EXITIP_FILE")"
-                    stealth_reason=$(stealth_block_reason "$sip")
-                    ;;
-            esac
+# ==================== состояния для меню (честные и однозначные) =============
+# Пресет одной строкой: сохранённое имя + сверка с живым ядром (по TTL).
+# При первом запуске файла состояния нет — «не установлен».
+preset_display() {
+    local p="не установлен"
+    [ -f "$PRESET_FILE" ] && p="$(cat "$PRESET_FILE")"
+    case "$p" in
+        windows|android|iphone)
+            local want live
+            want=$(get_preset_field "$p" 2)
+            live=$(sysctl_get net.ipv4.ip_default_ttl)
+            if [ "$want" = "$live" ]; then
+                echo "$p (активен)"
+            else
+                echo "$p (⚠ ядро не совпадает — перепримените)"
+            fi ;;
+        off) echo "off (отпечаток отключён)" ;;
+        *) echo "$p" ;;
+    esac
+}
+
+# Состояние stealth одним словом + причина. Три состояния:
+#   работает  — nft-цепочка стоит, входящие на exit-ip дропаются
+#   ожидает   — включено, но условие не выполнено (причина: ...)
+#   выключен  — осознанно отключено (--no-stealth)
+# $1 = "short" — без причины (для шапки меню)
+stealth_display() {
+    if [ -f "$NFT_FILE" ] && grep -q 'echo-request' "$NFT_FILE" 2>/dev/null; then
+        echo "работает"
+        return
+    fi
+    local pref=""
+    [ -f "$STEALTH_FILE" ] && pref="$(cat "$STEALTH_FILE")"
+    if [ "$pref" = "0" ]; then
+        echo "выключен (--no-stealth)"
+        return
+    fi
+    if [ "$pref" = "1" ]; then
+        local sip=""; [ -f "$EXITIP_FILE" ] && sip="$(cat "$EXITIP_FILE")"
+        local rs; rs=$(stealth_block_reason "$sip")
+        if [ -n "$rs" ]; then
+            if [ "${1:-}" = "short" ]; then echo "ожидает"; else echo "ожидает: $rs"; fi
+        else
+            echo "включён, применится при apply"
         fi
-        echo ""
-        echo -e "${C_G}╔══════════════════════════════════════════════════════════╗${C_0}"
-        echo -e "${C_G}║${C_C} tcp-fingerprint v$VERSION${C_0}  пресет: ${C_Y}$preset${C_0}"
-        echo -e "${C_G}╚══════════════════════════════════════════════════════════╝${C_0}"
-        echo -e " ${C_D}TTL=$ttl | TS=$ts | ECN=$ecn | SACK=$sack | MTU=${mtu:-?}${C_0}"
-        echo -e " ${C_D}rmem=$rmax | порты=$pr | exit-ip=$eip | stealth=$stealth_txt${C_0}"
-        echo ""
-        echo -e "  ${C_C}1${C_0}) ${C_G}WINDOWS${C_0} — применить"
-        echo -e "     ${C_D}полный JA4T Win10/11: 64240_2-1-1-4-1-3_1460_8"
-        echo -e "     ${C_D}+ виндовые порты 49152-65535 + счётчик IP ID как в Windows${C_0}"
-        echo -e "  ${C_C}2${C_0}) ${C_G}ANDROID${C_0} — применить"
-        echo -e "     ${C_D}стек Linux как у Android: 64/TS/65535/ws9 — full${C_0}"
-        echo -e "  ${C_C}3${C_0}) ${C_Y}IPHONE${C_0} — применить"
-        echo -e "     ${C_D}параметры iOS (partial: порядок опций iOS невоспроизводим)"
-        echo -e "     ${C_D}⚠ режет скорость одного потока (ws 4 → окно ~1MB)${C_0}"
-        echo -e "  ${C_C}4${C_0}) ${C_Y}OFF${C_0} — отключить отпечаток"
-        echo -e "     ${C_D}вернуть исходные значения сервера, оставаясь под управлением${C_0}"
-        echo -e "  ${C_C}5${C_0}) Статус — ${C_D}значения ядра и что чем управляется${C_0}"
-        echo -e "  ${C_C}6${C_0}) Проверка (verify) — ${C_D}живой SYN: 10 полей, порядок опций, порты, IP ID${C_0}"
-        echo -e "  ${C_C}7${C_0}) Аудит портов — ${C_D}все слушающие TCP/UDP с процессами,"
-        echo -e "     ${C_D}«выдающие сервер» порты и вердикт по exit-ip${C_0}"
-        echo -e "  ${C_C}8${C_0}) Выходящий IP: $eip — сменить"
-        echo -e "     ${C_D}к нему привязаны nft-страховка TTL/MSS и счётчик IP ID${C_0}"
-        echo -e "  ${C_C}9${C_0}) Stealth: ${stealth_txt} — переключить"
-        echo -e "     ${C_D}молча дропать входящие SYN/UDP/ping на exit-ip — как у Windows"
-        echo -e "     ${C_D}за роутером. Требует: 2+ публичных IP, exit-ip без слушающих сервисов${C_0}"
-        [ -n "$stealth_reason" ] && echo -e "     ${C_Y}причина неактивности: $stealth_reason${C_0}"
-        echo -e "  ${C_C}10${C_0}) Установить в /usr/local/sbin"
-        echo -e "     ${C_D}после этого команда tcp-fingerprint доступна из любого места${C_0}"
-        echo -e "  ${C_C}U${C_0}) ${C_R}UNINSTALL${C_0} — удалить всё и вернуть оригиналы"
-        echo -e "  ${C_C}0${C_0}) Выход"
-        printf "Выбор: "
-        read -r ans
-        local sflag="--stealth"
-        [ -f "$STEALTH_FILE" ] && [ "$(cat "$STEALTH_FILE")" = "0" ] && sflag="--no-stealth"
-        case "$ans" in
-            1|2|3)
-                local p; [ "$ans" = "1" ] && p=windows; [ "$ans" = "2" ] && p=android; [ "$ans" = "3" ] && p=iphone
-                local extra="$sflag"
-                [ "$eip" != "-" ] && extra="--exit-ip $eip $sflag"
-                # под-оболочка: любой die внутри не выкидывает из меню
-                ( ASSUME_YES=1 cmd_apply "$p" $extra )
-                ;;
-            4) ( ASSUME_YES=1 cmd_apply off ) ;;
-            5) ( cmd_status ) ;;
-            6) ( ASSUME_YES=1 cmd_verify ) ;;
-            7) ( cmd_ports ) ;;
-            8)
-                printf "Выходящий IP (Enter — оставить): "
-                read -r newip
-                if [ -n "$newip" ]; then
-                    echo "$newip" > "$EXITIP_FILE"
-                    preset="$(cat "$PRESET_FILE" 2>/dev/null || echo none)"
-                    case "$preset" in
-                        windows|android|iphone)
-                            log "переприменяю пресет $preset с новым exit-ip..."
-                            ( ASSUME_YES=1 cmd_apply "$preset" --exit-ip "$newip" "$sflag" )
-                            ;;
-                    esac
-                fi
-                ;;
-            9)
-                local cur=1 new=0
-                [ -f "$STEALTH_FILE" ] && cur="$(cat "$STEALTH_FILE")"
-                [ "$cur" = "0" ] && new=1
-                echo "$new" > "$STEALTH_FILE"
+        return
+    fi
+    echo "не задано (по умолчанию вкл при apply)"
+}
+
+# wscale из rmem_max: ilog2(x)-15 (та же формула, что у пресетов)
+wscale_from_rmax() {
+    local x="${1:-0}" w=0
+    while [ "$x" -gt 1 ] 2>/dev/null; do x=$(( x / 2 )); w=$((w + 1)); done
+    echo $(( w > 15 ? w - 15 : 0 ))
+}
+
+# человекочитаемый размер: 8388608 -> "8 МБ"
+humansize() {
+    local x="${1:-0}"
+    if [ "$x" -ge 1048576 ] 2>/dev/null; then echo "$(( x / 1048576 )) МБ"
+    elif [ "$x" -ge 1024 ] 2>/dev/null; then echo "$(( x / 1024 )) КБ"
+    else echo "${x} Б"; fi
+}
+
+# действие по индексу выбранного пункта (общее для стрелок и цифрового ввода)
+run_menu_action() { # $1 = индекс 0..10
+    local idx="$1"
+    local sflag="--stealth"
+    [ -f "$STEALTH_FILE" ] && [ "$(cat "$STEALTH_FILE")" = "0" ] && sflag="--no-stealth"
+    local eip="не задан"; [ -f "$EXITIP_FILE" ] && eip="$(cat "$EXITIP_FILE")"
+    case "$idx" in
+        0|1|2)
+            local p=""; [ "$idx" = "0" ] && p=windows; [ "$idx" = "1" ] && p=android; [ "$idx" = "2" ] && p=iphone
+            local extra="$sflag"
+            [ "$eip" != "не задан" ] && extra="--exit-ip $eip $sflag"
+            # под-оболочка: любой die внутри не выкидывает из меню
+            ( ASSUME_YES=1 cmd_apply "$p" $extra )
+            ;;
+        3) ( ASSUME_YES=1 cmd_apply off ) ;;
+        4) ( cmd_status ) ;;
+        5) ( ASSUME_YES=1 cmd_verify ) ;;
+        6) ( cmd_ports ) ;;
+        7)
+            local newip preset
+            printf "Выходящий IP (Enter — оставить): "
+            read -r newip
+            if [ -n "$newip" ]; then
+                echo "$newip" > "$EXITIP_FILE"
                 preset="$(cat "$PRESET_FILE" 2>/dev/null || echo none)"
                 case "$preset" in
                     windows|android|iphone)
-                        if [ -f "$NFT_FILE" ]; then
-                            ( regen_nft_current )
-                        else
-                            local extra="$sflag"
-                            [ "$eip" != "-" ] && extra="--exit-ip $eip $sflag"
-                            log "переприменяю пресет $preset со stealth=$new..."
-                            ( ASSUME_YES=1 cmd_apply "$preset" $extra )
-                        fi
+                        log "переприменяю пресет $preset с новым exit-ip..."
+                        ( ASSUME_YES=1 cmd_apply "$preset" --exit-ip "$newip" "$sflag" )
                         ;;
-                    *) log "stealth = $new (применится при следующем apply)" ;;
                 esac
-                ;;
-            U|u|у|У) ( cmd_uninstall ) ;;
-            10) ( cmd_install ) ;;
-            0|q|Q|й|Й) echo "Выход."; return 0 ;;
-            *) echo -e "${C_R}нет такого пункта${C_0}" ;;
+            fi
+            ;;
+        8)
+            # ВАЖНО: флаг для apply берём по НОВОМУ значению (после переключения),
+            # иначе apply перезапишет настройку старым состоянием
+            local cur=1 new=0 newflag="--no-stealth"
+            [ -f "$STEALTH_FILE" ] && cur="$(cat "$STEALTH_FILE")"
+            [ "$cur" = "0" ] && { new=1; newflag="--stealth"; }
+            echo "$new" > "$STEALTH_FILE"
+            local preset; preset="$(cat "$PRESET_FILE" 2>/dev/null || echo none)"
+            case "$preset" in
+                windows|android|iphone)
+                    if [ -f "$NFT_FILE" ]; then
+                        ( regen_nft_current )
+                    else
+                        local extra="$newflag"
+                        [ "$eip" != "не задан" ] && extra="--exit-ip $eip $newflag"
+                        log "переприменяю пресет $preset со stealth=$new..."
+                        ( ASSUME_YES=1 cmd_apply "$preset" $extra )
+                    fi
+                    ;;
+                *) log "stealth = $new (применится при следующем apply)" ;;
+            esac
+            ;;
+        9) ( cmd_install ) ;;
+        10) ( cmd_uninstall ) ;;
+    esac
+}
+
+# ==================== интерактивное меню =====================================
+# Полноэкранное стрелочное меню (чистый bash, ноль зависимостей): ↑/↓ + Enter.
+# Цифры 1-9 и u работают как быстрый ввод — для терминалов без стрелок.
+# Экран перерисовывается (не скроллится), выбранный пункт подсвечен,
+# под его списком — подсказка выбранного пункта.
+menu() {
+    MENU_MODE=1
+    local sel=0 i n key k
+    local -a items hints
+    while true; do
+        # --- состояния для шапки и пунктов ---
+        local ttl ts ecn sack rmax pr mtu eip
+        ttl=$(sysctl_get net.ipv4.ip_default_ttl); ts=$(sysctl_get net.ipv4.tcp_timestamps)
+        ecn=$(sysctl_get net.ipv4.tcp_ecn); sack=$(sysctl_get net.ipv4.tcp_sack)
+        rmax=$(sysctl_get net.core.rmem_max)
+        pr=$(sysctl_get net.ipv4.ip_local_port_range | tr '\t' '-')
+        mtu=$(detect_mtu); eip="не задан"
+        [ -f "$EXITIP_FILE" ] && eip="$(cat "$EXITIP_FILE")"
+        local sfull sshort scolor
+        sfull=$(stealth_display); sshort=$(stealth_display short)
+        case "$sshort" in
+            работает) scolor="$C_G" ;;
+            ожидает)  scolor="$C_Y" ;;
+            *)        scolor="$C_D" ;;
         esac
-        printf "%s" "Нажмите Enter..."
-        read -r
+
+        items=(
+            "Применить: WINDOWS — полный клон Win10/11"
+            "Применить: ANDROID — стек Linux как у Android"
+            "Применить: IPHONE — параметры iOS (partial ⚠)"
+            "Отключить отпечаток (OFF)"
+            "Статус"
+            "Verify — живая проверка SYN"
+            "Аудит портов"
+            "Выходящий IP: $eip"
+            "Stealth: ${scolor}${sshort}${C_0}"
+            "Установить в /usr/local/sbin"
+            "Удалить всё (uninstall)"
+            "Выход"
+        )
+        hints=(
+            "JA4T Win10/11 full: 64240_2-1-1-4-1-3_1460_8 + порты 49152-65535 + счётчик IP ID как в Windows"
+            "full: 64/TS/65535/ws9, порты 32768-60999 — ядро Linux и так совпадает со стеком Android"
+            "partial: порядок опций iOS невоспроизводим; ⚠ wscale 4 режет скорость одного потока (~окно/RTT)"
+            "вернуть исходные значения сервера, оставаясь под управлением скрипта"
+            "текущие значения ядра, состояние stealth и оригиналы для отката"
+            "захватить живой SYN и сверить 10 полей: TTL/окно/wscale/TS/ECN/SACK/MSS/опции/порты/IP ID"
+            "все слушающие TCP/UDP с процессами, «выдающие сервер» порты, вердикт по exit-ip"
+            "к нему привязаны nft-страховка TTL/MSS и счётчик IP ID; stealth требует явного exit-ip"
+            "тишина входящих на exit-ip, как у Windows за роутером; требует 2+ публичных IP и тёмый exit-ip"
+            "команда tcp-fingerprint станет доступна из любого места"
+            "вернуть оригиналы и удалить все файлы скрипта, включая установленную копию"
+            "—"
+        )
+        n=${#items[@]}
+        [ "$sel" -ge "$n" ] 2>/dev/null && sel=$(( n - 1 ))
+
+        # --- отрисовка (перерисовка экрана, без скролла) ---
+        printf '\033[H\033[2J'
+        printf "${C_G}──═${C_0} ${C_C}tcp-fingerprint ${C_D}v$VERSION${C_0}  ${C_Y}%s${C_0}\n" "$(preset_display)"
+        printf "${C_G}║${C_0} ${C_D}TTL %s · timestamps %s · ECN %s · SACK %s · MTU %s${C_0}\n" \
+            "$ttl" "$([ "$ts" = "0" ] && echo выкл || echo вкл)" \
+            "$([ "$ecn" = "2" ] && echo выкл || echo вкл)" \
+            "$([ "$sack" = "1" ] && echo вкл || echo выкл)" "${mtu:-?}"
+        printf "${C_G}║${C_0} ${C_D}wscale %s (буфер rmem_max %s) · исходящие порты %s${C_0}\n" \
+            "$(wscale_from_rmax "$rmax")" "$(humansize "$rmax")" "$pr"
+        printf "${C_G}║${C_0} ${C_D}exit-ip %s · stealth: %s%s${C_0}\n" "$eip" "$scolor" "$sshort"
+        printf "\n"
+        for ((i = 0; i < n; i++)); do
+            if [ "$i" = "$sel" ]; then
+                printf "  ${C_C}▶ %b${C_0}\n" "${items[$i]}"
+            else
+                printf "    %b\n" "${items[$i]}"
+            fi
+        done
+        printf "\n  ${C_D}%b${C_0}\n" "${hints[$sel]}"
+        printf "\n  ${C_D}↑/↓ — выбор · Enter — действие · 1-9 — быстрый выбор · q — выход${C_0}"
+
+        # --- ввод ---
+        key=""
+        IFS= read -rsn1 key || { echo ""; echo "Ввод закрыт — выход."; return 0; }
+        if [ "$key" = $'\x1b' ]; then
+            k=""
+            read -rsn2 -t 0.05 k || true
+            case "$k" in
+                '[A') sel=$(( (sel + n - 1) % n )) ;;
+                '[B') sel=$(( (sel + 1) % n )) ;;
+            esac
+            continue
+        fi
+        case "$key" in
+            "")  # Enter — выполнить выбранный
+                printf '\033[H\033[2J'
+                if [ "$sel" -eq "$(( n - 1 ))" ]; then
+                    echo "Выход."; return 0
+                fi
+                run_menu_action "$sel"
+                printf "\n%s" "Нажмите Enter..."
+                read -r
+                ;;
+            [1-9])
+                printf '\033[H\033[2J'
+                local idx=$(( key - 1 ))
+                # «10» = две клавиши: '1' и быстро '0' → Установить
+                if [ "$key" = "1" ]; then
+                    k=""
+                    read -rsn1 -t 0.05 k || true
+                    [ "$k" = "0" ] && idx=9
+                fi
+                if [ "$idx" -eq 10 ]; then echo "Выход."; return 0; fi
+                run_menu_action "$idx"
+                printf "\n%s" "Нажмите Enter..."
+                read -r
+                ;;
+            u|U|у|У)
+                printf '\033[H\033[2J'
+                ( cmd_uninstall )
+                printf "\n%s" "Нажмите Enter..."
+                read -r ;;
+            0|q|Q|й|Й)
+                echo ""; echo "Выход."; return 0 ;;
+        esac
     done
 }
 
