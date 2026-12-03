@@ -1326,7 +1326,7 @@ menu() {
             "$([ "$sack" = "1" ] && echo вкл || echo выкл)" "${mtu:-?}"
         printf "${C_G}║${C_0} ${C_D}wscale %s (буфер rmem_max %s) · исходящие порты %s${C_0}\n" \
             "$(wscale_from_rmax "$rmax")" "$(humansize "$rmax")" "$pr"
-        printf "${C_G}║${C_0} ${C_D}exit-ip %s · stealth: %s%s${C_0}\n" "$eip" "$scolor" "$sshort"
+        printf "${C_G}║${C_0} ${C_D}exit-ip %s · stealth: %b%b${C_0}\n" "$eip" "$scolor" "$sshort"
         printf "\n"
         for ((i = 0; i < n; i++)); do
             if [ "$i" = "$sel" ]; then
